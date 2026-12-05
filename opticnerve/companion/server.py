@@ -33,6 +33,7 @@ from .audio import MIC_PACKET, PhoneMicrophone, PhoneSpeaker
 from .audio_routes import RoutedSpeech, audio_state
 from .contract import PROTOCOL_VERSION, require_protocol
 from .preferences import ConversationPreferences, Reviews, read_custom, review, reviewer_for
+from .recording_voice import RecordingState, stable_recording
 from .remote import PhonePeer, execute_command, gateway_capabilities
 from .suggestions import Suggestions
 from .tools import CompanionTools
@@ -409,6 +410,7 @@ class CompanionServer:
             "audio_routes": None,
         }
         controls: set[asyncio.Task] = set()
+        recording = RecordingState()
 
         async def control(message):
             identity = message.get("id")
@@ -418,7 +420,10 @@ class CompanionServer:
                 camera = state["camera"]
                 if camera is None:
                     raise RuntimeError("Camera is still connecting")
-                result = await asyncio.to_thread(execute_command, camera, message.get("command"), message.get("arguments", {}))
+                command = message.get("command")
+                result = await asyncio.to_thread(execute_command, camera, command, message.get("arguments", {}))
+                if command in {"start_recording", "stop_recording"}:
+                    recording.observe(stable_recording(result), time.monotonic())
                 await peer.send({"type": "control_result", "id": identity, "ok": True, "result": result})
             except Exception as exc:
                 await peer.send({"type": "control_result", "id": identity, "ok": False, "error": self._safe_error(exc)})
@@ -472,6 +477,11 @@ class CompanionServer:
                 kind = message.get("type")
                 if kind == "camera_response" and role == "gateway":
                     peer.resolve(message)
+                elif kind == "recording_state" and role == "gateway":
+                    value = message.get("recording")
+                    if not peer.camera_capabilities["can_record"] or type(value) is not bool:
+                        raise ValueError("Invalid native recording state from the phone")
+                    recording.observe(value, time.monotonic())
                 elif kind == "start":
                     if start.is_set() or (voice is not None and not voice.done()):
                         raise ValueError("A voice conversation is already running")
@@ -564,6 +574,7 @@ class CompanionServer:
                     reap_controls()
                     began = time.monotonic()
                     if probe is None:
+                        probed_at = began
                         probe = asyncio.create_task(asyncio.to_thread(state["camera"].status))
                     await asyncio.wait((probe,), timeout=HEARTBEAT_SECONDS)
                     if not probe.done():
@@ -584,6 +595,7 @@ class CompanionServer:
                         await peer.send({"type": "camera_late", "seconds": round(late, 1)})
                     else:
                         fresh_at = time.monotonic()
+                        recording.observe(stable_recording(camera_state), probed_at)
                         await peer.send({"type": "camera_status", "state": camera_state})
                     await asyncio.sleep(max(0.0, HEARTBEAT_SECONDS - (time.monotonic() - began)))
             finally:
@@ -689,11 +701,15 @@ class CompanionServer:
                     deadline = asyncio.timeout(None)
                     remaining = state["remaining"]
 
-                    def prepare(playback, deadline=deadline, remaining=remaining):
+                    def prepare(playback, deadline=deadline):
                         # Waiting for the name is free; bound startup and cleanup once it is heard.
-                        loop.call_soon_threadsafe(deadline.reschedule, loop.time() + remaining * 60 + 90)
+                        loop.call_soon_threadsafe(deadline.reschedule, loop.time() + session.remaining_minutes * 60 + 90)
                         asyncio.run_coroutine_threadsafe(peer.send({"type": "talking", "name": name}), loop).result(5)
                         playback()
+
+                    async def recording_standby():
+                        deadline.reschedule(None)
+                        await peer.send({"type": "listening", "name": name, "brain": brain["id"]})
 
                     # No await between this check and the new session: a voice_stop either came before it or
                     # will find the session to stop.
@@ -726,6 +742,9 @@ class CompanionServer:
                         echo_cancelled=True,
                         attention=attention,
                         name_only=True,
+                        recording=recording if state["camera"].can_record else None,
+                        recording_standby=recording_standby,
+                        next_provider=lambda: self.provider_factory(vision.mode, brain, preferences.language_code),
                         prepare=prepare,
                         max_minutes=remaining,
                         idle_timeout=self.idle_timeout,
@@ -821,6 +840,10 @@ class CompanionServer:
                 # Stop the voice and its commands before releasing the physical camera.
                 stack.push_async_callback(shutdown)
                 state["camera"] = camera
+                if role == "browser" and camera.can_record:
+                    loop = asyncio.get_running_loop()
+                    camera.on_recording_state = lambda value, at: loop.call_soon_threadsafe(recording.observe, value, at)
+                    stack.callback(setattr, camera, "on_recording_state", None)
                 monitor = asyncio.create_task(health())
                 await peer.send(
                     {

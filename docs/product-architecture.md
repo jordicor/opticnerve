@@ -1,12 +1,12 @@
 # One engine, two products
 
 [Opticnerve](https://github.com/jordicor/opticnerve) is the shared Python engine.
-[Framepal](https://github.com/jordicor/framepal) focuses on filming, with an Android
+[Jibwing](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators) focuses on filming, with an Android
 app and a recording companion profile. [Camkin](https://github.com/jordicor/camkin)
 focuses on the home: conversation, guardian behavior, games and personality.
 
-Both products are small Python packages that require **Opticnerve 0.1.0 exactly**.
-They do not contain copies of the engine. `framepal start` runs the engine's
+Both products are small Python packages that require **Opticnerve 0.2.0 exactly**.
+They do not contain copies of the engine. `jibwing start` runs the engine's
 `companion` command; `camkin start` runs `live`. All existing engine commands stay
 available through either product name, subject to the connected camera's capabilities.
 The products provide role instructions and default personas; your saved name/persona
@@ -28,7 +28,7 @@ runs in a container asks the engine to start what the container needs
 
 Each launch checks the product profile's engine version before opening devices or
 providers. The wire contract's version is defined by Opticnerve's
-`companion/web/contract.json`. Framepal receives the same file as `protocol.json`
+`companion/web/contract.json`. Jibwing receives the same file as `protocol.json`
 when its release source is prepared. Gradle embeds that version in the APK; the
 browser embeds the server's matching version in its served script. Clients and
 server reject incompatible versions clearly, without downgrade or legacy shims.

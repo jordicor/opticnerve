@@ -137,13 +137,25 @@ def _edit_distance(a: str, b: str) -> int:
     return previous[-1]
 
 
+def _matches_name(word: str, target: str) -> bool:
+    return _edit_distance(word, target) <= (1 if len(target) >= 4 else 0)
+
+
 def name_mentioned(text: str, name: str) -> bool:
     """Whether ``text`` says ``name``; one letter off still counts for names of 4 letters or more (Mochi, Mochy)."""
     target = "".join(plain_words(name))
     if not target:
         return False
-    tolerance = 1 if len(target) >= 4 else 0
-    return any(_edit_distance(word, target) <= tolerance for word in plain_words(text))
+    return any(_matches_name(word, target) for word in plain_words(text))
+
+
+def after_initial_name(text: str, name: str) -> str | None:
+    """Use the usual name recognition tolerance, only at the start of the utterance."""
+    words, name_words = plain_words(text), plain_words(name)
+    count = len(name_words)
+    if not count or len(words) < count or not _matches_name("".join(words[:count]), "".join(name_words)):
+        return None
+    return " ".join(words[count:])
 
 
 def pcm_wav(pcm: bytes, rate: int, path: Any) -> None:
@@ -177,6 +189,12 @@ class Attention:
         if self._transcribe is None:
             return None
         return name_mentioned(self._transcribe(pcm, rate), self._name)
+
+    def starts_with_name(self, pcm: bytes, rate: int) -> bool:
+        """Recording commands require the configured name as the first spoken words."""
+        if self._transcribe is None:
+            raise ConfigError("Recording commands require local name recognition")
+        return after_initial_name(self._transcribe(pcm, rate), self._name) is not None
 
 
 def local_transcriber(config: Config, language: Optional[str]) -> Optional[Transcribe]:

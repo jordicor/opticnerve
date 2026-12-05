@@ -30,6 +30,7 @@ class WhisperProfile:
     model: str
     device: str
     compute_type: str
+    cpu_threads: int = 0  # Zero uses the speech engine's normal threading settings.
 
     @classmethod
     def from_environment(cls) -> WhisperProfile | None:
@@ -161,7 +162,11 @@ def load_model(profile: WhisperProfile, *, local_files_only: bool) -> Any:
         register_cuda_dll_dirs()
     try:
         return WhisperModel(
-            profile.model, device=profile.device, compute_type=profile.compute_type, local_files_only=local_files_only
+            profile.model,
+            device=profile.device,
+            compute_type=profile.compute_type,
+            cpu_threads=profile.cpu_threads,
+            local_files_only=local_files_only,
         )
     except Exception as exc:
         hint = " Check your CUDA 12/cuDNN 9 libraries." if profile.device == "cuda" else ""

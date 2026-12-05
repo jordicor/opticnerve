@@ -11,6 +11,7 @@ from unittest.mock import patch
 from opticnerve.companion.audio import PhoneMicrophone, PhoneSpeaker
 from opticnerve.companion.contract import PROTOCOL_VERSION
 from opticnerve.companion.preferences import Verdict
+from opticnerve.companion.recording_voice import RecordingPhrase, RecordingState
 from opticnerve.companion.remote import (
     PhonePeer,
     RemoteCamera,
@@ -259,6 +260,30 @@ class ValidationTests(unittest.TestCase):
 
 
 class AttentionTests(unittest.TestCase):
+    def test_recording_phrase_adapts_to_room_noise_and_bounds_unbroken_input(self):
+        phrase = RecordingPhrase(16000)
+        chunk = bytes(3200)  # 100 ms
+        for rms in [0.0] * 10 + [0.025] * 100:
+            phrase.feed(chunk, rms)
+        self.assertTrue(phrase.ready)
+        for _ in range(15):
+            prefix = phrase.feed(chunk, 0.18)
+        self.assertIsNotNone(prefix)
+        for i in range(400):
+            if phrase.ended:
+                break
+            phrase.continue_input(chunk, 0.18 if i % 4 == 0 else 0.025)
+        self.assertEqual(phrase.admitted_samples, phrase.max_seconds * phrase.rate)
+
+    def test_old_status_probe_cannot_undo_a_newer_recording_confirmation(self):
+        state = RecordingState()
+        state.observe(True, 2)
+        state.observe(True, 4)
+        state.observe(False, 3)
+        self.assertTrue(state.active)
+        state.observe(False, 5)
+        self.assertFalse(state.active)
+
     def test_missing_local_recognizer_fails_before_opening_voice(self):
         with patch("opticnerve.live.local_transcriber", return_value=None):
             with self.assertRaisesRegex(ConfigError, "local-whisper"):
@@ -312,6 +337,7 @@ class StartupTests(unittest.TestCase):
             args = SimpleNamespace(
                 port=8765, host="127.0.0.1", tls_cert=None, tls_key=None, token_file=None, pairing_file=None,
                 public_url=None, provider=provider, model=None, voice=None, max_minutes=10, idle_timeout=90, gateway=True,
+                listening_cpu_threads=None,
             )  # fmt: skip
             created.clear()
             with patch("opticnerve.companion.server.CompanionServer", Server):
@@ -330,6 +356,31 @@ class StartupTests(unittest.TestCase):
             )
             self.assertEqual(run("elevenlabs"), ("elevenlabs", "", "", "websocket"))
             self.assertEqual(run(None), ("openai-live", "gpt-live", "marin", "webrtc"))
+
+    def test_name_recognition_cpu_limit_reaches_the_local_model(self):
+        from unittest.mock import AsyncMock, Mock
+
+        from opticnerve.cli import build_parser
+        from opticnerve.commands.companion import cmd_companion
+        from opticnerve.local_whisper import WhisperProfile, load_model
+
+        args = build_parser().parse_args(["companion", "--gateway", "--listening-cpu-threads", "2"])
+        with temp_home():
+            profile = WhisperProfile("small", "cpu", "int8")
+            config = dataclasses.replace(Config.load(), stt_backend="local-whisper", whisper_profile=profile)
+            with patch("opticnerve.companion.server.CompanionServer") as server:
+                server.return_value.serve = AsyncMock()
+                server.return_value.brains = []
+                cmd_companion(config, args)
+            selected = server.call_args.args[0].whisper_profile
+            engine = Mock()
+            with patch.dict("sys.modules", faster_whisper=engine):
+                load_model(selected, local_files_only=True)
+            engine.WhisperModel.assert_called_once_with(
+                "small", device="cpu", compute_type="int8", cpu_threads=2, local_files_only=True
+            )
+            with self.assertRaisesRegex(ConfigError, "in-process Whisper on CPU"):
+                cmd_companion(dataclasses.replace(config, stt_backend="local-http"), args)
 
     def test_web_search_comes_from_a_signed_in_chatgpt_plan_in_the_conversation_language(self):
         from types import SimpleNamespace
@@ -355,6 +406,7 @@ class StartupTests(unittest.TestCase):
         args = SimpleNamespace(
             port=8765, host="127.0.0.1", tls_cert=None, tls_key=None, token_file=None, pairing_file=None,
             public_url=None, provider=None, model=None, voice=None, max_minutes=10, idle_timeout=90, gateway=True,
+            listening_cpu_threads=None,
         )  # fmt: skip
         brain = {"id": "elevenlabs:claude-opus-5-5", "provider": "elevenlabs", "model": "claude-opus-5-5", "vision": True}
         with temp_home():
@@ -873,6 +925,152 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.01)
             self.assertEqual(len(checks), 4)
             await client.close()
+
+    async def test_recording_admits_one_named_phrase_and_resumes_the_same_conversation(self):
+        from threading import Event
+
+        checks = []
+        loop = asyncio.get_running_loop()
+        slow_check = asyncio.Event()
+        release = Event()
+        self.addCleanup(release.set)
+        # The local Spanish recognizer sometimes writes the spoken name as "Machi".
+        words = iter(("Mochi, start recording", "I was telling Mochi a story", "Machi, tilt up"))
+
+        def transcribe(pcm, rate):
+            checks.append(pcm)
+            if len(checks) == 4:
+                loop.call_soon_threadsafe(slow_check.set)
+                if not release.wait(8):
+                    raise TimeoutError("Stopping REC did not release the conversation from the name check")
+                return "Mochi, late request"
+            return next(words)
+
+        self.enterContext(
+            patch("opticnerve.companion.server.prepare_attention", return_value=("Mochi", Attention(None, "Mochi", transcribe)))
+        )
+        client = await self.connect()
+        self.addAsyncCleanup(client.close)
+        await self.receive(client, "ready")
+        await client.send(json.dumps({"type": "start", "ai_language": "auto", "custom_instructions": "", "vision": "off"}))
+        await self.receive(client, "audio_config")
+        await client.send(json.dumps({"type": "audio_ready", "state": phone_audio_state()}))
+        await self.receive(client, "listening")
+        await self.speech(client)
+        first = self.provider
+        await self.receive(client, "talking")
+        async with asyncio.timeout(3):
+            while not first.audio:
+                await asyncio.sleep(0.01)
+        first.emit(kind="transcript", role="user", text="Let's film the lighthouse.")
+        first.emit(kind="tool_call", name="start_recording", call_id="record", args={})
+        await asyncio.wait_for(first.wait_results(1), 3)
+        first.emit(kind="transcript", role="assistant", text="Recording.")
+        first.emit(kind="turn_complete")
+        await self.receive(client, "listening")
+        self.assertTrue(first.closed)
+        self.assertTrue(self.camera.recording)
+
+        async def packets(pcm, count):
+            for _ in range(count):
+                await client.send(b"\x01" + pcm)
+
+        quiet = bytes(3200)
+        narration, command = (square(level, 100, 16000) for level in (0.17, 0.11))
+        await packets(quiet, 8)
+        await packets(narration, 55)  # Includes the name mid-sentence. Never recheck its tail.
+        await packets(quiet, 8)
+        async with asyncio.timeout(2):
+            while len(checks) < 2:
+                await asyncio.sleep(0.01)
+        second = self.providers[1]
+        self.assertFalse(second.connected)
+        await packets(command, 18)
+        await packets(quiet, 8)
+        await packets(narration, 12)  # Starts before the answer, after the named phrase ended.
+
+        async def keep_microphone_open():
+            while True:
+                await packets(quiet, 1)
+                await asyncio.sleep(0.1)
+
+        microphone = asyncio.create_task(keep_microphone_open())
+        self.addCleanup(microphone.cancel)
+        await self.receive(client, "talking")
+        async with asyncio.timeout(3):
+            while second.audio.count(command) < 18 or quiet not in second.audio:
+                await asyncio.sleep(0.01)
+        self.assertEqual(second.audio.count(command), 18)
+        self.assertNotIn(narration, second.audio)
+        self.assertIn(("user", "Let's film the lighthouse."), second.histories[0])
+        second.emit(kind="transcript", role="assistant", text="Framing adjusted.")
+        second.emit(kind="turn_complete")
+        await self.receive(client, "listening")
+        self.assertTrue(second.closed)
+        self.assertNotIn(narration, second.audio)
+
+        # A physical stop restores conversation even while a busy CPU is still checking a phrase.
+        await packets(quiet, 8)
+        await packets(narration, 18)
+        await asyncio.wait_for(slow_check.wait(), 2)
+        self.camera.recording = False
+        while (await self.receive(client, "camera_status"))["state"]["recording"]:
+            await packets(quiet, 1)
+        await packets(narration, 3)
+        await self.receive(client, "talking")
+        release.set()
+        third = self.providers[2]
+        async with asyncio.timeout(2):
+            while narration not in third.audio:
+                await asyncio.sleep(0.01)
+        self.assertIn(("assistant", "Framing adjusted."), third.histories[0])
+        self.assertEqual(len(checks), 4)
+
+    async def test_phone_rec_notice_precedes_audio_and_named_stop_restores_free_speech(self):
+        from websockets.asyncio.client import connect
+
+        words = iter(("I was telling Mochi a story", "Mochi, stop recording"))
+        attention = Attention(None, "Mochi", lambda pcm, rate: next(words))
+        self.enterContext(patch("opticnerve.companion.server.prepare_attention", return_value=("Mochi", attention)))
+        self.enterContext(patch("opticnerve.companion.server.HEARTBEAT_SECONDS", 5))
+        client = await connect(self.url)
+        self.addAsyncCleanup(client.close)
+        camera = {"transport": "wifi", "can_record": True, "can_track": True, "can_settings": True}
+        await client.send(
+            json.dumps({"type": "auth", "version": PROTOCOL_VERSION, "role": "gateway", "camera": camera, "token": "t" * 40})
+        )
+        await self.receive(client, "protocol")
+        await client.send(json.dumps({"type": "camera_ready", "version": PROTOCOL_VERSION}))
+        await self.receive(client, "ready")
+        await self.receive(client, "camera_status")
+        self.assertFalse(self.provider.connected)
+        policy = {"require_headset": True, "require_confirmation": True, "authorization_seconds": 0}
+        await client.send(
+            json.dumps(
+                {"type": "start", "command_policy": policy, "ai_language": "auto", "custom_instructions": "", "vision": "off"}
+            )
+        )
+        await self.receive(client, "audio_config")
+        await client.send(json.dumps({"type": "audio_ready", "state": phone_audio_state()}))
+        await self.receive(client, "listening")
+        self.camera.recording = True
+        await client.send(json.dumps({"type": "recording_state", "recording": True}))
+        await self.speech(client)
+        await self.speech(client)
+        await self.receive(client, "talking")
+        async with asyncio.timeout(3):
+            while not self.provider.audio:
+                await asyncio.sleep(0.01)
+        self.provider.emit(kind="tool_call", name="stop_recording", call_id="stop", args={})
+        await asyncio.wait_for(self.provider.wait_results(1), 3)
+        self.assertFalse(self.camera.recording)
+        ordinary = square(0.21, 100, 16000)
+        await client.send(b"\x01" + ordinary)
+        async with asyncio.timeout(3):
+            while ordinary not in self.provider.audio:
+                await asyncio.sleep(0.01)
+        self.assertFalse(self.provider.closed)
+        self.assertEqual(list(words), [])
 
     async def test_provider_failure_ends_only_the_voice_and_keeps_recording(self):
         async def failed_connect(*args):

@@ -8,7 +8,7 @@ AI models can already look at a picture and hold a spoken conversation. Putting 
 
 It runs on your computer as a command-line tool and an MCP server. It's free and open source under the MIT license, with no account or cloud service of its own. The AI providers you turn on use your own accounts, and the camera's sounds, gestures, games and pet behaviors work with no AI at all.
 
-**Status:** 0.1.0, the first public release. Commands and the Python API may still change, which is why the products built on Opticnerve pin an exact version.
+**Status:** 0.2.0, an early public release. Commands and the Python API may still change, which is why the products built on Opticnerve pin an exact version.
 
 ## Who it's for
 
@@ -20,7 +20,7 @@ It runs on your computer as a command-line tool and an MCP server. It's free and
 
 Two projects by the same author use Opticnerve as their engine. If you'd rather have a finished product than a toolkit, start with one of them:
 
-- **Framepal**: film yourself with a DJI Osmo Pocket 3 while an AI in your earbuds frames, records and tracks with the camera. An Android app plus a server you run yourself.
+- **Jibwing**: film yourself with a DJI Osmo Pocket 3 while an AI in your earbuds frames, records and tracks with the camera. An Android app plus a server you run yourself.
 - **Camkin**: a home companion and guardian inside a pan-tilt Tapo camera. It turns to whoever calls it, chats, plays, keeps an eye on the house and gets to know its people, if they want it to.
 
 Each one is a small package on top of this engine with its own profile, documentation and app. [How they fit together](docs/product-architecture.md).
@@ -31,7 +31,7 @@ Each one is a small package on top of this engine with its own profile, document
 flowchart LR
     camera["Camera<br/>Tapo C210 or C200,<br/>DJI Osmo Pocket 3"] <-->|"video, sound,<br/>head, speaker"| engine["Opticnerve<br/>on your computer"]
     engine <-->|"MCP, realtime voice,<br/>cloud or local models"| brain["The AI you choose<br/>Claude, Gemini, GPT,<br/>Grok, Ollama models"]
-    project["Your project<br/>(or Framepal, Camkin)"] -->|"profile, commands"| engine
+    project["Your project<br/>(or Jibwing, Camkin)"] -->|"profile, commands"| engine
 ```
 
 The camera is the body and the AI model is the brain. Opticnerve turns the camera's streams into things a model can use, such as a fresh still, a transcript, a sound level or a recognized face, and turns the model's decisions into motion and sound. You can change the brain without touching the body.
@@ -52,7 +52,7 @@ Through the camera's own speaker. With no API key, it has procedural creature so
 
 ### Moves
 
-Pan and tilt over ONVIF, with nearly 30 gestures (nod, shake, giggle, shy peek, sneeze...) and emotions that pair a gesture with a sound. Every movement ends with a stop command, even after an error. Several cameras in one place run together as one pet, and a conversation follows its person from one camera to the next. Through Framepal's Android app it also drives a DJI Osmo Pocket 3: pan, tilt and zoom, recording and ActiveTrack.
+Pan and tilt over ONVIF, with nearly 30 gestures (nod, shake, giggle, shy peek, sneeze...) and emotions that pair a gesture with a sound. Every movement ends with a stop command, even after an error. Several cameras in one place run together as one pet, and a conversation follows its person from one camera to the next. Through Jibwing's Android app it also drives a DJI Osmo Pocket 3: pan, tilt and zoom, recording and ActiveTrack.
 
 ### Thinks with the brain you choose
 

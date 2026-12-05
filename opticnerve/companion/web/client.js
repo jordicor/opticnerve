@@ -55,7 +55,8 @@ function render() {
     ending: ["Ending the conversation…", "The camera and any recording keep going."],
   }[phase];
   ui.voiceTitle.textContent = title;
-  ui.voiceDetail.textContent = detail;
+  ui.voiceDetail.textContent = camera?.recording && (phase === "listening" || phase === "talking")
+    ? `During REC, start each request with “${name}”.` : detail;
   ui.connect.disabled = connected;
   // One button: start a conversation, or end it and keep filming.
   ui.start.textContent = talking ? "End conversation" : "Start conversation";

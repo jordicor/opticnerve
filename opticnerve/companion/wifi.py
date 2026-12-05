@@ -37,6 +37,7 @@ from .protocol import (
     parse_datagram,
     stick,
 )
+from .recording_voice import stable_recording
 from .tracking import TrackingView, observation_skew, selection, selfie_parameter, selfie_state, tracking_state
 from .zoom import LENS_UNITS, TOPICS, zoom_factor, zoom_limit, zoom_position
 
@@ -98,6 +99,7 @@ class PocketWifi:
         self._image_at = 0.0
         self._unit_at = 0.0
         self._state: dict | None = None
+        self.on_recording_state: Callable[[bool, float], None] | None = None
         self._state_at = 0.0
         self._battery: int | None = None
         self._owns_recording = False
@@ -325,7 +327,11 @@ class PocketWifi:
                     if waiter is not None and waiter.empty():
                         waiter.put_nowait(message)
                 if message.command == (2, 0x80):
+                    previous = stable_recording(self._state)
                     self._state, self._state_at = camera_state(message.payload), now
+                    recording = stable_recording(self._state)
+                    if recording is not None and recording != previous and self.on_recording_state is not None:
+                        self.on_recording_state(recording, now)
                 elif message.command == (0x0D, 2) and len(message.payload) >= 21:
                     self._battery = message.payload[20]
                 elif message.command == (2, 0x89):

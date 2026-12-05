@@ -493,7 +493,7 @@ checks. Active observations bypass the voice-idle timeout, but not session or da
 limits. Images and additional replies increase provider usage. This opt-in is
 incompatible with `live --mute` and `live --discreet`.
 
-Framepal's Android **Pocket visual coaching** switch uses this same engine loop with
+Jibwing's Android **Pocket visual coaching** switch uses this same engine loop with
 filming instructions. Both paths have local simulated coverage; real Gemini 4 latency,
 advice quality and camera/audio acceptance remain pending.
 

@@ -44,6 +44,7 @@ from functools import partial
 from typing import Any, Awaitable, Callable, ContextManager, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from .. import memory, pin, pinpad
+from ..companion.recording_voice import RecordingPhrase, RecordingState, stable_recording
 from ..config import Config
 from ..errors import ConfigError
 from ..media import snapshot
@@ -150,6 +151,7 @@ POCKET_COACHING_INSTRUCTIONS = (
 )
 # With an attention check, a voice nobody aims at the pet listens this long more for its name.
 NAME_LISTEN_SECONDS = 2.5
+MAX_RECORDING_PREFIX_AGE = 5.0  # Skip old queued phrases when local inference cannot keep up with narration.
 # Voices that were not for the pet are logged at most this often.
 IGNORED_LOG_SECONDS = 60.0
 # Providers may emit a tool call slightly before its input transcription.
@@ -407,6 +409,9 @@ class RealtimeSession:
         volume: Any = None,
         companion: Any = None,
         proactive_vision: bool = False,
+        recording: RecordingState | None = None,
+        recording_standby: Optional[Callable[[], Awaitable[None]]] = None,
+        next_provider: Optional[Callable[[], RealtimeProvider]] = None,
     ):
         """``prepare`` (blocking) runs when the gate opens: it calls the supplied playback starter once it has
         canceled ambient behavior, before waiting for the motor to finish. ``hold_gaze`` keeps automatic
@@ -463,6 +468,19 @@ class RealtimeSession:
             raise ValueError(f"The voice output runs at {out.sample_rate} Hz but {provider.name} sends {provider.output_rate} Hz")
         self.config = config
         self.companion = companion
+        self._recording = recording
+        self._recording_standby = recording_standby
+        self._next_provider = next_provider
+        self._previous_seconds = 0.0
+        self._standby_since = 0.0
+        self._record_phrase: RecordingPhrase | None = None
+        self._record_generation = 0.0
+        self._record_reply_done = False
+        self._awaiting_post_rec_speech = False
+        self._record_result_at = 0.0
+        self._record_result_generation = None
+        if recording is not None and (gate != "voice" or attention is None or recording_standby is None or next_provider is None):
+            raise ConfigError("Recording standby needs a local voice gate, a standby notification, and a new voice provider")
         if companion is not None:
             companion.notify = self._companion_note
         self.provider = provider
@@ -472,6 +490,7 @@ class RealtimeSession:
         self._provider_drained = asyncio.Event()
         self._renewing = False
         self._provider_connected = False
+        self._provider_closed = False
         self._audio_catchup = False
         self._renewed_at = -math.inf
         self._fresh_voice_required = False
@@ -715,98 +734,160 @@ class RealtimeSession:
         pump = MicPump(self.mic, asyncio.get_running_loop(), self._chunks)
         pump.start()
         try:
-            preroll = await self._wait_for_voice() if self.gate == "voice" else []
-            self._opening_audio = preroll
-            if self._ended.is_set():
-                return self.summary()
-            self._day = self._today()
-            if usage.minutes_used(self._day) >= self.daily_budget_minutes:
-                # Another camera of the place used today's last minutes while this one waited: not a failure.
-                self._log("[realtime] today's realtime minutes ran out while waiting; not connecting")
-                self._finish("daily_budget")
-                return self.summary()
-            remaining = usage.require_budget(self.daily_budget_minutes, self._day)
-            limit_minutes = min(self.max_minutes, remaining)
-            tools, instructions = self._catalog()
-            self._log(f"[realtime] connecting to {self.provider.name} ({self.provider.model})...")
-            # Prepare local playback immediately: recognition/context and the provider must not delay the name acknowledgment.
-            prepared = asyncio.get_running_loop().run_in_executor(None, self._take_output)
-            connecting = None
-            try:
-                # Read when the conversation opens (maybe hours after run() began): where the head points now.
-                house, history = await asyncio.get_running_loop().run_in_executor(None, self._opening_context)
-                self._prior_history = history
-                connecting = asyncio.create_task(self.provider.connect(instructions + "\n\n" + house, tools, history))
-                await asyncio.gather(asyncio.shield(prepared), connecting)
-            finally:
-                # A failed speaker must not leave a paid connection opening in the background.
-                # The blocking body handoff must also finish before its owner releases it.
-                if connecting is not None and not connecting.done():
-                    connecting.cancel()
-                await asyncio.gather(prepared, *([connecting] if connecting is not None else []), return_exceptions=True)
-            self._connected_at = self._charged_until = self._last_activity = self._clock()
-            self._provider_connected = True
-            if self.companion is not None and self.companion.audio_routes is not None and self.provider.context_updates:
-                from ..companion.audio_routes import audio_context
-
-                await self.provider.send_context(audio_context(self.companion.audio_routes))
-            usage.charge(self._day, 0.0, new_session=True)
-            memory.count("conversation")
-            self._log(f"[realtime] connected; limit {limit_minutes:.1f} min, idle timeout {self.idle_timeout:g} s")
-            if self.provider.opening_audio_seconds is not None:
-                preroll = last_seconds(preroll, self.mic.sample_rate, self.provider.opening_audio_seconds)
-            for chunk in preroll:
-                if self._speech_activity is not None:
-                    await self._send_speech(chunk)
-                else:
-                    await self.provider.send_audio(chunk, self.mic.sample_rate)
-            if self._opening is not None:
-                self._log("[realtime] the pet opens the conversation itself")
-                if not preroll:
-                    self._drop_waiting_audio()
-                # It sees whom it greets before its first words.
-                await self._first_look()
-                await self.provider.send_text(self._opening)
-            elif self.gate == "voice" and self.vision.mode == "on-demand":
-                # Someone spoke: a first picture of who it is, while the model already listens. Called by
-                # name without a face in view, it first turns to find them.
-                find = self._find_person and self.opened_because == "name"
-                self._start_background(self._first_look(find=find))
-            await self._converse(limit_minutes * 60.0, remaining < self.max_minutes)
+            continuing = False
+            while not self._ended.is_set():
+                preroll = await self._wait_for_voice() if self.gate == "voice" else []
+                if self._ended.is_set():
+                    break
+                self._opening_audio = preroll
+                await self._run_paid_segment(preroll, continuing)
+                if self._ended.is_set():
+                    break
+                # Only the REC timer can complete a segment without ending this conversation.
+                await self._close_provider()
+                self._previous_seconds += self._charged_until - self._connected_at
+                self._connected_at = None
+                if self._ended.is_set():
+                    break
+                if self.remaining_minutes <= 0:
+                    self._finish("max_minutes")
+                    break
+                self._standby_since = self._clock()
+                self._audio_catchup = False
+                await self._recording_standby()
+                if self._ended.is_set():
+                    break
+                self.provider = self._next_provider()
+                self._provider_closed = False
+                self._current_turn = ""
+                self._cancelled_turns.clear()
+                self._completed_calls.clear()
+                self._segment_usage = {}
+                self._visual_reply_pending = False
+                self._barged = False
+                self._record_phrase = None
+                self._record_reply_done = False
+                self._record_result_at = 0.0
+                self._record_result_generation = None
+                continuing = True
         finally:
             self._ended.set()
             stop_selection = self.companion is not None and self.companion.close()
             self._close_pin_pad()
             # A search on the motion worker may still be finishing a turn of the head.
             self.vision.invalidate_captures()
-            self.stats["images_sent"] -= self.provider.discard_pending_images()
             pump.stop()
             self._motion_executor.shutdown(wait=False, cancel_futures=True)
             self._io_executor.shutdown(wait=False, cancel_futures=True)
             try:
-                try:
-                    if stop_selection:
-                        await asyncio.get_running_loop().run_in_executor(None, self.companion.camera.stop)
-                finally:
-                    final_usage = await self.provider.close()
-                if self._provider_connected:
-                    # The provider can deliver final text and usage while the connection closes.
-                    async for event in self.provider.events():
-                        if event.kind in ("transcript", "turn_complete", "usage"):
-                            await self._on_event(event)
-                if final_usage is not None:
-                    self._final_usage(final_usage)
+                if stop_selection:
+                    await asyncio.to_thread(self.companion.camera.stop)
             finally:
-                if self._connected_at is not None:
-                    self._flush_transcripts()
-                    self._checkpoint(self._clock())
+                await self._close_provider()
         # A conversation that moved to another camera ended there, not here.
         if self._end_reason in FAREWELL_REASONS and not self.handed_to:
             await self._farewell()
         return self.summary()
 
+    @property
+    def remaining_minutes(self) -> float:
+        """Available voice time at the start of the next provider connection."""
+        return max(0.0, self.max_minutes - self._previous_seconds / 60)
+
+    async def _run_paid_segment(self, preroll: list[bytes], continuing: bool) -> None:
+        if self.proactive_vision:
+            self.provider.proactive_video = True
+        self._day = self._today()
+        if usage.minutes_used(self._day) >= self.daily_budget_minutes:
+            # Another camera of the place used today's last minutes while this one waited: not a failure.
+            self._log("[realtime] today's realtime minutes ran out while waiting; not connecting")
+            self._finish("daily_budget")
+            return
+        remaining = usage.require_budget(self.daily_budget_minutes, self._day)
+        limit_minutes = min(self.remaining_minutes, remaining)
+        tools, instructions = self._catalog(continuing=continuing or self._recording_active())
+        self._log(f"[realtime] connecting to {self.provider.name} ({self.provider.model})...")
+        # Prepare local playback immediately: recognition/context and the provider must not delay the name acknowledgment.
+        prepared = asyncio.get_running_loop().run_in_executor(None, self._take_output)
+        connecting = None
+        try:
+            # Read when the conversation opens (maybe hours after run() began): where the head points now.
+            if continuing:
+                house = await asyncio.to_thread(self._continuation_state)
+                house = CONTINUATION_INSTRUCTIONS + "\n\n" + house
+                history = recent_history(self._history_lines())
+            else:
+                house, history = await asyncio.to_thread(self._opening_context)
+                self._prior_history = history
+            connecting = asyncio.create_task(self.provider.connect(instructions + "\n\n" + house, tools, history))
+            await asyncio.gather(asyncio.shield(prepared), connecting)
+        finally:
+            # A failed speaker must not leave a paid connection opening in the background.
+            # The blocking body handoff must also finish before its owner releases it.
+            if connecting is not None and not connecting.done():
+                connecting.cancel()
+            await asyncio.gather(prepared, *([connecting] if connecting is not None else []), return_exceptions=True)
+        self._connected_at = self._charged_until = self._last_activity = self._clock()
+        self._provider_connected = True
+        if self.companion is not None and self.companion.audio_routes is not None and self.provider.context_updates:
+            from ..companion.audio_routes import audio_context
+
+            await self.provider.send_context(audio_context(self.companion.audio_routes))
+        usage.charge(self._day, 0.0, new_session=True)
+        if not continuing:
+            memory.count("conversation")
+        self._log(f"[realtime] connected; limit {limit_minutes:.1f} min, idle timeout {self.idle_timeout:g} s")
+        if self._recording_active() and self._record_phrase is None:
+            preroll = []
+        if continuing:
+            # The local recognizer has already verified fresh microphone speech for a REC request.
+            self._fresh_voice_required = self._record_phrase is None and self._awaiting_post_rec_speech
+            self._fresh_voice_heard = not self._fresh_voice_required
+        if self.provider.opening_audio_seconds is not None and self._record_phrase is None:
+            preroll = last_seconds(preroll, self.mic.sample_rate, self.provider.opening_audio_seconds)
+        for chunk in preroll:
+            if self._speech_activity is not None:
+                await self._send_speech(chunk)
+            else:
+                await self.provider.send_audio(chunk, self.mic.sample_rate)
+        if self._record_phrase is not None:
+            self._audio_catchup = True
+        if self._opening is not None:
+            self._log("[realtime] the pet opens the conversation itself")
+            if not preroll:
+                self._drop_waiting_audio()
+            # It sees whom it greets before its first words.
+            await self._first_look()
+            await self.provider.send_text(self._opening)
+        elif self.gate == "voice" and self.vision.mode == "on-demand" and not continuing and not self._recording_active():
+            # Someone spoke: a first picture of who it is, while the model already listens. Called by
+            # name without a face in view, it first turns to find them.
+            find = self._find_person and self.opened_because == "name"
+            self._start_background(self._first_look(find=find))
+        await self._converse(limit_minutes * 60.0, remaining < self.remaining_minutes)
+
+    async def _close_provider(self) -> None:
+        if self._provider_closed:
+            return
+        self._provider_closed = True
+        connected, self._provider_connected = self._provider_connected, False
+        try:
+            self.stats["images_sent"] -= self.provider.discard_pending_images()
+            final_usage = await self.provider.close()
+            if connected:
+                # Providers may deliver final text and usage during close.
+                async for event in self.provider.events():
+                    if event.kind in ("transcript", "turn_complete", "usage"):
+                        await self._on_event(event)
+            if final_usage is not None:
+                self._final_usage(final_usage)
+        finally:
+            if self._connected_at is not None:
+                self._flush_transcripts()
+                self._checkpoint(self._clock())
+
     def summary(self) -> Dict[str, Any]:
-        seconds = (self._charged_until - self._connected_at) if self._connected_at is not None else 0.0
+        seconds = self._previous_seconds + ((self._charged_until - self._connected_at) if self._connected_at is not None else 0.0)
         return {
             "provider": self.provider.name,
             "model": self.provider.model,
@@ -817,7 +898,7 @@ class RealtimeSession:
             "vision": self.vision.mode,
             "proactive_vision": self.proactive_vision,
             "reason": self._end_reason,
-            "connected": self._connected_at is not None,
+            "connected": self._previous_seconds > 0 or self._connected_at is not None,
             "seconds": round(seconds, 1),
             "minutes_today": round(usage.minutes_used(self._day), 2) if self._day else 0.0,
             "daily_budget_minutes": self.daily_budget_minutes,
@@ -873,9 +954,13 @@ class RealtimeSession:
             self._log(f"[realtime] picture sent to the model ({self.stats['images_sent']} in this conversation)")
             return True
 
+    def _recording_active(self) -> bool:
+        return self._recording is not None and self._recording.active is True
+
     def _proactive_active(self) -> bool:
         return (
             self.proactive_vision
+            and not self._recording_active()
             and self.vision.mode == "on-demand"
             and (self.companion is None or self.companion.views.default()["source"] == "pocket")
             and not self._ended.is_set()
@@ -943,7 +1028,7 @@ class RealtimeSession:
         )
         if self.companion is not None:
             tools = self.companion.catalog(tools)
-        if getattr(self.provider, "renewable", False):
+        if getattr(self.provider, "renewable", False) or self._recording is not None:
             tools.append(HISTORY_TOOL)
         if not self.provider.supports_images:
             tools = [tool for tool in tools if tool.name not in (*VISION_TOOLS, "vision_settings", "camera_subject_challenge")]
@@ -980,6 +1065,11 @@ class RealtimeSession:
         if self.proactive_vision:
             instructions += "\n\n" + (
                 POCKET_COACHING_INSTRUCTIONS if self.companion is not None else CAMERA_OBSERVATION_INSTRUCTIONS
+            )
+        if self._recording is not None:
+            instructions += (
+                " During native recording, answer the single named request and give no unsolicited coaching."
+                " Normal conversation resumes when recording stops."
             )
         if not continuing and self._opening is None and self.opened_because == "name":
             instructions += "\n\n" + CALLED_CUE
@@ -1056,7 +1146,12 @@ class RealtimeSession:
 
     def _start_output(self) -> None:
         self.out.start_playback()
-        if self._opening is None and self.opened_because == "name":
+        if (
+            self._opening is None
+            and self.opened_because == "name"
+            and not self._previous_seconds
+            and not self._recording_active()
+        ):
             self.out.mix(self._runner.sound_pcm(CALLED_SOUND))
 
     def _drop_waiting_audio(self) -> None:
@@ -1076,18 +1171,44 @@ class RealtimeSession:
         stopped = asyncio.create_task(self._ended.wait())
         opened = asyncio.create_task(self._open_requested.wait())
         self.waiting = True
+        recording_phrase = None
+        generation = None
         try:
             while True:
                 chunk_task = asyncio.create_task(self._chunks.get())
                 await asyncio.wait([chunk_task, stopped, opened], return_when=asyncio.FIRST_COMPLETED)
-                if not chunk_task.done():
+                if stopped.done() or opened.done():
                     chunk_task.cancel()
                     return []
                 item = chunk_task.result()
                 if item is None:
                     self.mic.level()
                     raise RuntimeError("The audio source ended before anyone spoke")
-                _, chunk, rms = item
+                captured, chunk, rms = item
+                if self._recording is not None:
+                    if self._recording.active is None:
+                        continue
+                    if generation != self._recording.changed_at:
+                        generation = self._recording.changed_at
+                        recording_phrase = RecordingPhrase(self.mic.sample_rate) if self._recording.active else None
+                        gate.reset()
+                    if captured < generation or (recording_phrase is not None and captured < self._standby_since):
+                        continue
+                    if recording_phrase is not None:
+                        prefix = recording_phrase.feed(chunk, rms)
+                        if prefix is None or self._clock() - captured > MAX_RECORDING_PREFIX_AGE:
+                            continue
+                        named = await self._check_recording_name(prefix, stopped)
+                        if named and generation == self._recording.changed_at and not self._ended.is_set():
+                            self._record_phrase = recording_phrase
+                            self._record_generation = generation
+                            self.opened_because = "name"
+                            return prefix
+                        continue
+                    if self._previous_seconds:
+                        self.opened_because = "recording_stopped"
+                        self._awaiting_post_rec_speech = not self._vad.voiced(rms)
+                        return [chunk]
                 trusted = self._input_gate is None or self._input_gate() is None
                 if gate.feed(chunk, rms, trusted):
                     self._vad.noise = gate.sense.floor
@@ -1097,6 +1218,8 @@ class RealtimeSession:
                         heard = await self._addressed(gate.preroll(), stopped, opened)
                         if heard is not None and self._input_gate is not None and self._input_gate() is not None:
                             heard = None
+                    if self._recording is not None and generation != self._recording.changed_at:
+                        continue
                     if heard is not None and await self._answers(heard):
                         return heard
                     gate.reset()
@@ -1104,6 +1227,18 @@ class RealtimeSession:
             self.waiting = False
             stopped.cancel()
             opened.cancel()
+
+    async def _check_recording_name(self, prefix: list[bytes], stopped: asyncio.Task) -> bool:
+        # A slow CPU may still be decoding the prefix when someone stops recording or ends voice.
+        changed = asyncio.create_task(self._recording.changed.wait())
+        check = asyncio.create_task(asyncio.to_thread(self._attention.starts_with_name, b"".join(prefix), self.mic.sample_rate))
+        try:
+            done, _ = await asyncio.wait((check, changed, stopped), return_when=asyncio.FIRST_COMPLETED)
+            return check in done and check.result()
+        finally:
+            changed.cancel()
+            check.cancel()
+            await asyncio.gather(changed, check, return_exceptions=True)
 
     async def _answers(self, heard: List[bytes]) -> bool:
         """Whether this camera answers a voice that was for the pet, or another camera of the place does."""
@@ -1184,7 +1319,11 @@ class RealtimeSession:
             for task in [*loops, ended, *self._tool_tasks]:
                 task.cancel()
             await asyncio.gather(*loops, ended, *self._tool_tasks, return_exceptions=True)
-        self._log(f"[realtime] conversation ended: {self._end_reason}")
+        self._log(
+            f"[realtime] conversation ended: {self._end_reason}"
+            if self._ended.is_set()
+            else "[realtime] recording: local standby"
+        )
 
     def _finish(self, reason: str) -> None:
         if not self._end_reason:
@@ -1220,8 +1359,8 @@ class RealtimeSession:
                 return
             # The pump keeps collecting microphone audio while a provider connection is replaced.
             async with self._provider_lock:
-                await self._send_chunk(item)
-            if self._audio_catchup:
+                sent = await self._send_chunk(item)
+            if self._audio_catchup and sent:
                 age = self._clock() - item[0]
                 if age > 0.2:
                     # GPT-Live rejects large bursts above 1.2x real time. Keep every buffered word.
@@ -1229,21 +1368,34 @@ class RealtimeSession:
                 else:
                     self._audio_catchup = False
 
-    async def _send_chunk(self, item: MicItem) -> None:
+    async def _send_chunk(self, item: MicItem) -> bool:
         assert item is not None
         rate = self.mic.sample_rate
         captured, chunk, rms = item
         self._mic_queue_max_age = max(self._mic_queue_max_age, self._clock() - captured)
         duration = chunk_ms(chunk, rate)
+        if self._recording is not None:
+            if captured < self._recording.changed_at:
+                return False
+            if self._recording.active:
+                phrase = self._record_phrase
+                if phrase is None or self._record_generation != self._recording.changed_at or phrase.ended:
+                    # Providers with server-side endpointing still need silence to finish this turn.
+                    if self._audio_catchup and self._clock() - captured > 0.2:
+                        return False
+                    await self.provider.send_audio(bytes(len(chunk)), rate)
+                    return True
+                if phrase.continue_input(chunk, rms):
+                    self._record_reply_done = False
         if (
             self.companion is not None
             and self.companion.audio_check is not None
             and self.companion.audio_check.discards(captured)
         ):
-            return
+            return False
         if self._speech_activity is not None:
             await self._send_speech(chunk)
-            return
+            return True
         if self.companion is not None and self.companion.routed_speech is not None and self.out.phrase_active():
             self._phrase_voiced_ms = self._phrase_voiced_ms + duration if self._vad.voiced(rms) else 0.0
             if self._barge_in_enabled and self._phrase_voiced_ms >= BARGE_IN_MS:
@@ -1253,7 +1405,7 @@ class RealtimeSession:
             self._phrase_voiced_ms = 0.0
         if self._ending_since is not None:
             await self.provider.send_audio(bytes(len(chunk)), rate)
-            return
+            return True
         # Audio recorded during the quiet handoff cannot contain the new provider's speaker echo.
         speaking = self.out.speaking() and not self._barged and captured >= self._renewed_at
         decision = "pass" if self._echo_cancelled else self._duplex.decide(rms, duration, speaking, self._output_level())
@@ -1261,6 +1413,8 @@ class RealtimeSession:
             if self._vad.voiced(rms):
                 self._last_activity = self._clock()
                 self._fresh_voice_heard = True
+                if self._awaiting_post_rec_speech:
+                    self._fresh_voice_required = self._awaiting_post_rec_speech = False
             if not speaking:
                 self._listen(chunk, duration)
             await self.provider.send_audio(chunk, rate)
@@ -1276,6 +1430,7 @@ class RealtimeSession:
             self._muted.clear()
             self._muted_ms = 0.0
             await self.provider.send_audio(chunk, rate)
+        return True
 
     async def _send_speech(self, chunk: bytes) -> None:
         """Send cleaned speech with explicit activity; interrupt locally before waiting on the provider."""
@@ -1381,6 +1536,7 @@ class RealtimeSession:
                 raise RuntimeError("A provider issued a late action during session renewal; it was not executed")
             self._start_tool(event)
         elif event.kind == "interrupted":
+            self._record_reply_done = False
             self._flush_transcripts()
             self._last_activity = self._clock()
             # After a local barge-in the voice is already cut; only the provider's own interruptions remain.
@@ -1391,6 +1547,8 @@ class RealtimeSession:
                     self._cancelled_turns.add(event.turn or self._current_turn)
                 await self.provider.cancel(self.out.clear())
         elif event.kind == "turn_complete":
+            if self._recording_active():
+                self._record_reply_done = True
             self._visual_reply_pending = False
             self._flush_transcripts()
             self.stats["turns"] += 1
@@ -1662,6 +1820,12 @@ class RealtimeSession:
                     )
                 )
             spec = self._tool_specs.get(event.name)
+            if self._recording is not None and ok and event.name in ("start_recording", "stop_recording"):
+                self._recording.observe(stable_recording(outcome.result), time.monotonic())
+            if self._recording_active():
+                self._record_result_at = self._clock()
+                self._record_result_generation = self._recording.changed_at
+                self._record_reply_done = False
             silent = bool(spec is not None and spec.body_action and ok)
             # Answered before the head moves: live models hold their next words until a call is answered.
             # GPT-Live may transmit a buffered picture with this result. Finish that send before confirming vision off.
@@ -1788,17 +1952,27 @@ class RealtimeSession:
 
     async def _confirm_command(self, event: RealtimeEvent, turn: int, cancellation: int) -> ToolOutcome:
         from ..companion.voice_confirmation import confirmation_digits
+        from ..live import after_initial_name
+
+        def confirmation_text(text: str) -> str:
+            if self._recording_active() or self._record_phrase is not None:
+                remainder = after_initial_name(text, self.pet_name)
+                if remainder is not None:
+                    return remainder
+            return text
 
         try:
             args = event.args or {}
             code = args.get("code")
             if not isinstance(code, str) or len(code) != 2 or not code.isascii() or not code.isdecimal():
                 raise ConfigError("Repeat the two-digit confirmation code")
-            heard = await self._heard_utterance(event, turn, lambda text: confirmation_digits(text) is not None)
+            heard = await self._heard_utterance(
+                event, turn, lambda text: confirmation_digits(confirmation_text(text)) is not None
+            )
             if heard is None:
                 raise ConfigError("No new spoken confirmation was heard; ask the user to repeat the code")
             return await asyncio.get_running_loop().run_in_executor(
-                self._io_executor, self.companion.confirm_command, args, heard, cancellation
+                self._io_executor, self.companion.confirm_command, args, (heard[0], confirmation_text(heard[1])), cancellation
             )
         except TOOL_ERRORS as exc:
             return ToolOutcome({"ok": False, "error": str(exc)})
@@ -1882,7 +2056,7 @@ class RealtimeSession:
         self._tell(text)
 
     def _tell_now(self, text: str) -> None:
-        if self._ended.is_set() or self._connected_at is None:
+        if self._ended.is_set() or not self._provider_connected or self._renewing:
             return
         self._start_background(self.provider.send_text(text))
 
@@ -1895,7 +2069,7 @@ class RealtimeSession:
         current = self.companion.observe_audio(state)
         if current is not state:
             return
-        if self._connected_at is not None and self.provider.context_updates:
+        if self._provider_connected and not self._renewing and self.provider.context_updates:
             self._start_background(self.provider.send_context(audio_context(state)))
 
     async def _move_head(self, event: RealtimeEvent, motion: Callable[[], None]) -> bool:
@@ -2065,6 +2239,15 @@ class RealtimeSession:
                     self._finish("end_conversation")
                     return
                 continue
+            if self._recording_active() and not self._tool_tasks and not self.out.speaking():
+                phrase = self._record_phrase if self._record_generation == self._recording.changed_at else None
+                awaiting_reply = phrase is not None or self._record_result_generation == self._recording.changed_at
+                input_done = phrase is None or phrase.ended
+                quiet = now - max(self._last_activity, self._record_result_at)
+                reply_settled = (self._record_reply_done and quiet >= 1.0) or quiet >= 12.0
+                backend_busy = getattr(self.provider, "renewable", False) and not self.provider.renewal_ready()
+                if not backend_busy and (not awaiting_reply or (input_done and reply_settled)):
+                    return
             if now - self._last_activity >= self.idle_timeout and not self._tool_tasks and not self._proactive_active():
                 self._finish("idle_timeout")
                 return

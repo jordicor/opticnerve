@@ -8,7 +8,7 @@ Los modelos de IA ya pueden mirar una imagen y mantener una conversación hablad
 
 Funciona en tu ordenador como herramienta de línea de comandos y como servidor MCP. Es libre y de código abierto, con licencia MIT, sin cuenta ni servicio en la nube propios. Los proveedores de IA que actives usan tus propias cuentas, y los sonidos, gestos, juegos y comportamientos de mascota de la cámara funcionan sin ninguna IA.
 
-**Estado:** 0.1.0, la primera versión pública. Los comandos y la API de Python aún pueden cambiar, y por eso los productos hechos con Opticnerve fijan una versión exacta.
+**Estado:** 0.2.0, una de las primeras versiones públicas. Los comandos y la API de Python aún pueden cambiar, y por eso los productos hechos con Opticnerve fijan una versión exacta.
 
 ## Para quién es
 
@@ -20,7 +20,7 @@ Funciona en tu ordenador como herramienta de línea de comandos y como servidor 
 
 Dos proyectos del mismo autor usan Opticnerve como motor. Si prefieres un producto terminado a un kit de herramientas, empieza por uno de ellos:
 
-- **Framepal**: grábate con una DJI Osmo Pocket 3 mientras una IA en tus auriculares encuadra, graba y hace seguimiento con la cámara. Una app de Android más un servidor que montas tú.
+- **Jibwing**: grábate con una DJI Osmo Pocket 3 mientras una IA en tus auriculares encuadra, graba y hace seguimiento con la cámara. Una app de Android más un servidor que montas tú.
 - **Camkin**: un compañero y guardián para casa dentro de una cámara motorizada Tapo. Se gira hacia quien lo llama, conversa, juega, cuida de la casa y llega a conocer a su gente, si esa gente quiere.
 
 Cada uno es un paquete pequeño sobre este motor, con su propio perfil, documentación y app. [Cómo encajan](docs/product-architecture.md) (en inglés).
@@ -31,7 +31,7 @@ Cada uno es un paquete pequeño sobre este motor, con su propio perfil, document
 flowchart LR
     camera["Cámara<br/>Tapo C210 o C200,<br/>DJI Osmo Pocket 3"] <-->|"vídeo, sonido,<br/>cabeza, altavoz"| engine["Opticnerve<br/>en tu ordenador"]
     engine <-->|"MCP, voz en tiempo real,<br/>modelos en la nube o locales"| brain["La IA que elijas<br/>Claude, Gemini, GPT,<br/>Grok, modelos de Ollama"]
-    project["Tu proyecto<br/>(o Framepal, Camkin)"] -->|"perfil, comandos"| engine
+    project["Tu proyecto<br/>(o Jibwing, Camkin)"] -->|"perfil, comandos"| engine
 ```
 
 La cámara es el cuerpo y el modelo de IA es el cerebro. Opticnerve convierte lo que capta la cámara en cosas que un modelo puede usar, como una imagen recién tomada, una transcripción, un nivel de sonido o una cara reconocida, y convierte las decisiones del modelo en movimiento y sonido. Puedes cambiar de cerebro sin tocar el cuerpo.
@@ -52,7 +52,7 @@ Por el propio altavoz de la cámara. Sin ninguna clave de API tiene sonidos de c
 
 ### Se mueve
 
-Giro e inclinación por ONVIF, con casi 30 gestos (asentir, negar, reírse, asomarse con timidez, estornudar...) y emociones que combinan un gesto con un sonido. Cada movimiento termina con una orden de parada, incluso después de un error. Varias cámaras de un mismo lugar funcionan juntas como una sola mascota, y una conversación sigue a su persona de una cámara a la siguiente. A través de la app de Android de Framepal también maneja una DJI Osmo Pocket 3: giro, inclinación y zoom, grabación y ActiveTrack.
+Giro e inclinación por ONVIF, con casi 30 gestos (asentir, negar, reírse, asomarse con timidez, estornudar...) y emociones que combinan un gesto con un sonido. Cada movimiento termina con una orden de parada, incluso después de un error. Varias cámaras de un mismo lugar funcionan juntas como una sola mascota, y una conversación sigue a su persona de una cámara a la siguiente. A través de la app de Android de Jibwing también maneja una DJI Osmo Pocket 3: giro, inclinación y zoom, grabación y ActiveTrack.
 
 ### Piensa con el cerebro que elijas
 

@@ -1,6 +1,6 @@
 # Security
 
-Opticnerve runs on your computer or server and controls your camera. Framepal can
+Opticnerve runs on your computer or server and controls your camera. Jibwing can
 connect a camera through your Android phone; Camkin usually runs on the home LAN.
 
 ## Threat model in one paragraph
@@ -13,7 +13,7 @@ move it or speak through it. The bridge binds go2rtc and the STT server to
 `stt-server --host 0.0.0.0`) on a network you trust. **Never forward these ports
 to the internet.**
 
-Framepal's authenticated companion endpoint is different: the phone can reach it
+Jibwing's authenticated companion endpoint is different: the phone can reach it
 through a trusted HTTPS/WSS reverse proxy or direct TLS. Expose only that endpoint,
 keep its pairing token private, and do not forward the camera/relay/STT ports along
 with it. Chosen AI providers receive the audio, images and prompts needed for their

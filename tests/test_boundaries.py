@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 # The products built on Opticnerve are never named in its code.
-FORBIDDEN = re.compile(r"framepal|camkin", re.IGNORECASE)
+FORBIDDEN = re.compile(r"jibwing|camkin", re.IGNORECASE)
 TEXT = {".py", ".js", ".html", ".css", ".json", ".md", ".yaml", ".toml", ".txt"}
 
 

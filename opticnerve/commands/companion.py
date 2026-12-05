@@ -73,6 +73,13 @@ def cmd_companion(config: Config, args):
 
     if not 1 <= args.port <= 65535:
         raise ConfigError("Companion port must be within 1..65535")
+    if args.listening_cpu_threads is not None:
+        profile = config.whisper_profile
+        if args.listening_cpu_threads < 1:
+            raise ConfigError("--listening-cpu-threads needs a positive number of threads")
+        if config.stt_backend != "local-whisper" or profile is None or profile.device != "cpu":
+            raise ConfigError("--listening-cpu-threads requires in-process Whisper on CPU. Check setup --hearing.")
+        config = dataclasses.replace(config, whisper_profile=dataclasses.replace(profile, cpu_threads=args.listening_cpu_threads))
     tls = server_tls(args.host, args.tls_cert, args.tls_key)
     token_path = Path(args.token_file) if args.token_file else paths.runtime_dir() / "companion.token"
     token = pairing_token(token_path)
@@ -147,3 +154,9 @@ def register(sub):
     )
     parser.add_argument("--max-minutes", type=float, default=10)
     parser.add_argument("--idle-timeout", type=float, default=90)
+    parser.add_argument(
+        "--listening-cpu-threads",
+        type=int,
+        metavar="N",
+        help="Limit CPU threads for local Whisper name recognition. Try 1 or 2 to leave CPU available for other work.",
+    )

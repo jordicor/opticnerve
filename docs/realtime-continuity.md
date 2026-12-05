@@ -1,6 +1,6 @@
 # Long voice conversations
 
-Pocket/Framepal and C210/Camkin use the same `RealtimeSession`. A provider's
+Pocket/Jibwing and C210/Camkin use the same `RealtimeSession`. A provider's
 connection or session limit does not create a new local camera conversation.
 
 | Provider | Continuation |
@@ -34,7 +34,7 @@ speech. Native session resumption also deduplicates repeated tool-call IDs.
 
 Your configured conversation duration, idle timeout, and daily minute budget
 still apply to the entire conversation. Provider renewal does not restart these
-limits, count another local conversation, or reset usage totals. Framepal accepts
+limits, count another local conversation, or reset usage totals. Jibwing accepts
 any finite positive `--max-minutes` value; raise the daily budget separately if you
 want to use longer conversations. Nothing silently raises spending limits.
 

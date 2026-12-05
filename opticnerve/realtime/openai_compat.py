@@ -48,6 +48,7 @@ from ..config import Config
 from ..errors import ConfigError
 from . import RealtimeEvent, ToolSpec, require_api_key
 from .audio import alaw_decode, alaw_encode
+from .continuity import HISTORY_TOOL, history_context, recent_history
 from .transport import WebSocketAdapter
 
 TELEPHONE_RATE = 8000
@@ -124,6 +125,9 @@ def session_update_message(
                 "output": output,
             },
         }
+        if HISTORY_TOOL in tools:
+            # REC can close this socket. Keep the user's words alongside the assistant's replies.
+            session["audio"]["input"]["transcription"] = {"model": "gpt-transcribe"}
     else:
         session = {
             "instructions": instructions,
@@ -184,7 +188,7 @@ class OpenAICompatRealtime(WebSocketAdapter):
         self.supports_images = info.supports_images
         # The bridge decides when a tool result makes the model speak (response.create): body tools stay.
         self.body_language = True
-        self.seeds_history = False
+        self.seeds_history = True
         # A tool result starts a new response here, so a turn cannot be kept silent this way.
         self.silent_turns = False
         self.opening_audio_seconds = None
@@ -201,13 +205,13 @@ class OpenAICompatRealtime(WebSocketAdapter):
         self._audio_item: Optional[List[Any]] = None
 
     async def connect(self, instructions: str, tools: List[ToolSpec], history: Sequence[Tuple[str, str]] = ()) -> None:
-        if history:
-            raise ValueError(f"{self.description} takes no seeded conversation history")
         await self._open()
         await self._expect("session.created")
         await self._send_raw(session_update_message(self.name, instructions, tools, self.voice, self.telephone))
         await self._expect("session.updated")
         self._start_reader()
+        if history:
+            await self._add_text(history_context(recent_history(history)))
 
     async def _expect(self, event_type: str) -> None:
         while True:
@@ -241,13 +245,16 @@ class OpenAICompatRealtime(WebSocketAdapter):
             }
         )
 
-    async def send_text(self, text: str) -> None:
+    async def _add_text(self, text: str) -> None:
         await self._send_json(
             {
                 "type": "conversation.item.create",
                 "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]},
             }
         )
+
+    async def send_text(self, text: str) -> None:
+        await self._add_text(text)
         if self._active_response:
             self._response_pending = True
         else:

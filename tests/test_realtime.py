@@ -2946,6 +2946,8 @@ class GeminiAdapterTests(unittest.TestCase):
 @unittest.skipUnless(HAS_WEBSOCKETS, "websockets is not installed (uv sync --extra realtime)")
 class OpenAICompatAdapterTests(unittest.TestCase):
     def test_session_update_shapes(self):
+        from opticnerve.realtime.continuity import HISTORY_TOOL
+
         openai = session_update_message("openai", "Be cute.", TOOLS, voice="marin", telephone=True)["session"]
         self.assertEqual(openai["type"], "realtime")
         self.assertEqual(openai["audio"]["input"]["format"], {"type": "audio/pcma"})
@@ -2958,6 +2960,9 @@ class OpenAICompatAdapterTests(unittest.TestCase):
         wide = session_update_message("openai", "x", [], telephone=False)["session"]
         self.assertEqual(wide["audio"]["output"]["format"], {"type": "audio/pcm", "rate": 24000})
         self.assertNotIn("tools", wide)
+        self.assertNotIn("transcription", wide["audio"]["input"])
+        recording = session_update_message("openai", "x", [HISTORY_TOOL], telephone=False)["session"]
+        self.assertEqual(recording["audio"]["input"]["transcription"], {"model": "gpt-transcribe"})
         xai = session_update_message("xai", "x", TOOLS, voice="eve")["session"]
         self.assertEqual(xai["tools"][0], {"type": "web_search"}, "Grok searches the web itself")
         self.assertNotIn({"type": "web_search"}, openai["tools"])
@@ -3024,7 +3029,7 @@ class OpenAICompatAdapterTests(unittest.TestCase):
         async def scenario() -> Dict[str, Any]:
             async with FakeServer([handler]) as server:
                 provider = OpenAICompatRealtime(self.config, "openai", url=f"ws://127.0.0.1:{server.port}/v1/realtime")
-                await provider.connect("Be cute.", TOOLS)
+                await provider.connect("Be cute.", TOOLS, [("user", "We were filming the lighthouse.")])
                 events = await collect_until(provider, "interrupted")
                 await provider.send_audio(square(0.1, 20, 8000), 8000)
                 await provider.send_tool_result("c1", "gesture", {"ok": True}, silent=True)  # r1 had audio: no response
@@ -3056,7 +3061,10 @@ class OpenAICompatAdapterTests(unittest.TestCase):
         self.assertEqual(types[0], "session.update")
         append = next(m for m in sent if m["type"] == "input_audio_buffer.append")
         self.assertEqual(base64.b64decode(append["audio"]), alaw_encode(square(0.1, 20, 8000)))
-        outputs = [m["item"]["call_id"] for m in sent if m["type"] == "conversation.item.create"]
+        items = [m["item"] for m in sent if m["type"] == "conversation.item.create"]
+        self.assertEqual(items[0]["role"], "user")
+        self.assertIn("We were filming the lighthouse.", items[0]["content"][0]["text"])
+        outputs = [item["call_id"] for item in items if item["type"] == "function_call_output"]
         self.assertEqual(outputs, ["c1", "c3"])
         # The server already cancels on speech_started, so no response.cancel; the deferred response.create is dropped.
         self.assertNotIn("response.cancel", types)

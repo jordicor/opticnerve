@@ -8,7 +8,7 @@ KI-Modelle können schon heute ein Bild ansehen und sich per Sprache unterhalten
 
 Sie läuft auf deinem Computer als Kommandozeilenwerkzeug und als MCP-Server. Sie ist kostenlos und Open Source unter der MIT-Lizenz, ohne eigenes Konto und ohne eigenen Cloud-Dienst. Die KI-Anbieter, die du einschaltest, nutzen deine eigenen Konten, und die Geräusche, Gesten, Spiele und das Haustierverhalten der Kamera funktionieren ganz ohne KI.
 
-**Status:** 0.1.0, die erste öffentliche Version. Befehle und die Python-API können sich noch ändern, deshalb legen die Produkte, die auf Opticnerve aufbauen, eine exakte Version fest.
+**Status:** 0.2.0, eine frühe öffentliche Version. Befehle und die Python-API können sich noch ändern, deshalb legen die Produkte, die auf Opticnerve aufbauen, eine exakte Version fest.
 
 ## Für wen es gedacht ist
 
@@ -20,7 +20,7 @@ Sie läuft auf deinem Computer als Kommandozeilenwerkzeug und als MCP-Server. Si
 
 Zwei Projekte desselben Autors nutzen Opticnerve als Engine. Wenn dir ein fertiges Produkt lieber ist als ein Baukasten, fang mit einem davon an:
 
-- **Framepal**: Filme dich mit einer DJI Osmo Pocket 3, während eine KI in deinen Kopfhörern mit der Kamera den Bildausschnitt bestimmt, aufnimmt und Motive verfolgt. Eine Android-App plus ein Server, den du selbst betreibst.
+- **Jibwing**: Filme dich mit einer DJI Osmo Pocket 3, während eine KI in deinen Kopfhörern mit der Kamera den Bildausschnitt bestimmt, aufnimmt und Motive verfolgt. Eine Android-App plus ein Server, den du selbst betreibst.
 - **Camkin**: ein Begleiter und Wächter für dein Zuhause, der in einer schwenkbaren Tapo-Kamera wohnt. Er dreht sich zu dem, der ihn ruft, plaudert, spielt, behält das Haus im Blick und lernt seine Menschen kennen, wenn sie das möchten.
 
 Beide sind kleine Pakete auf Basis dieser Engine, jeweils mit eigenem Profil, eigener Dokumentation und eigener App. [Wie sie zusammenpassen](docs/product-architecture.md) (auf Englisch).
@@ -31,7 +31,7 @@ Beide sind kleine Pakete auf Basis dieser Engine, jeweils mit eigenem Profil, ei
 flowchart LR
     camera["Kamera<br/>Tapo C210 oder C200,<br/>DJI Osmo Pocket 3"] <-->|"Video, Ton,<br/>Kopf, Lautsprecher"| engine["Opticnerve<br/>auf deinem Computer"]
     engine <-->|"MCP, Echtzeit-Sprache,<br/>Cloud- oder lokale Modelle"| brain["Die KI deiner Wahl<br/>Claude, Gemini, GPT,<br/>Grok, Ollama-Modelle"]
-    project["Dein Projekt<br/>(oder Framepal, Camkin)"] -->|"Profil, Befehle"| engine
+    project["Dein Projekt<br/>(oder Jibwing, Camkin)"] -->|"Profil, Befehle"| engine
 ```
 
 Die Kamera ist der Körper, das KI-Modell das Gehirn. Opticnerve macht aus den Streams der Kamera etwas, das ein Modell nutzen kann, etwa ein frisches Standbild, ein Transkript, einen Lautstärkepegel oder ein erkanntes Gesicht, und setzt die Entscheidungen des Modells in Bewegung und Ton um. Du kannst das Gehirn wechseln, ohne den Körper anzufassen.
@@ -52,7 +52,7 @@ Das Mikrofon der Kamera, ein Mikrofon an deinem Computer oder eine Datei. Die Um
 
 ### Bewegen
 
-Schwenken und Neigen über ONVIF, mit fast 30 Gesten (Nicken, Kopfschütteln, Kichern, schüchternes Hervorlugen, Niesen...) und Emotionen, die eine Geste mit einem Geräusch verbinden. Jede Bewegung endet mit einem Stoppbefehl, auch nach einem Fehler. Mehrere Kameras an einem Ort laufen zusammen als ein einziges Haustier, und ein Gespräch folgt seiner Person von einer Kamera zur nächsten. Über die Android-App von Framepal steuert Opticnerve auch eine DJI Osmo Pocket 3: Schwenken, Neigen und Zoomen, Aufnahme und ActiveTrack.
+Schwenken und Neigen über ONVIF, mit fast 30 Gesten (Nicken, Kopfschütteln, Kichern, schüchternes Hervorlugen, Niesen...) und Emotionen, die eine Geste mit einem Geräusch verbinden. Jede Bewegung endet mit einem Stoppbefehl, auch nach einem Fehler. Mehrere Kameras an einem Ort laufen zusammen als ein einziges Haustier, und ein Gespräch folgt seiner Person von einer Kamera zur nächsten. Über die Android-App von Jibwing steuert Opticnerve auch eine DJI Osmo Pocket 3: Schwenken, Neigen und Zoomen, Aufnahme und ActiveTrack.
 
 ### Denken mit dem Gehirn deiner Wahl
 

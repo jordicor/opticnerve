@@ -449,6 +449,27 @@ Then speak freely across turns without repeating it. This reuses the existing
 `live --open-on name` attention check and realtime conversation engine. After a
 goodbye or idle timeout, it waits for the name again.
 
+Native recording changes an enabled voice to single requests. Once the Pocket reports REC, the
+server closes the paid voice connection after the current action and reply. Between requests it
+checks the start of each new phrase locally. Pause briefly, then begin with the configured name.
+Only that phrase reaches the voice provider; later narration and proactive coaching stay out of
+the exchange. The next addressed request carries the recent conversation and local camera state.
+With the OpenAI Realtime GA adapter, connected voice segments also request input transcription
+so the next connection can recover the user's side of the conversation. This can add transcription
+usage during active voice. Local standby opens no voice or cloud transcription connection.
+The local detector follows the noise floor. A short pause ends the authorized phrase, with a
+30-second input limit if sustained noise masks the pause.
+Stopping REC restores an already opened conversation without another name. Manual recording alone
+never opens voice, and ending voice on the phone also ends local listening.
+For in-process Whisper on a busy CPU, add `--listening-cpu-threads 2` (or `1`) to the server
+command. This limits inference threads while checking names and keeps the selected model.
+Fewer threads leave more processor time for other apps but may delay recognition. In REC, the
+server skips phrases already queued for over five seconds before recognition can start.
+Stopping REC takes effect even if the last name check is still running.
+Protocol 10 adds the gateway's `recording_state {recording}` message. During voice, Android sends
+a change reported by the Pocket before the next microphone packet on the same connection. The
+browser's locally connected Pocket reports changes from its telemetry reader.
+
 You can interrupt it like any person: say its name or simply start talking while it
 speaks. The phone's communication audio cancels the voice it plays, so the microphone
 reaches the provider except during an explicit local audio check, and the provider's own speech detection cuts the
@@ -790,8 +811,8 @@ brain's provider, answered by `custom_instructions_review {id, ok, accepted, rea
 
 ## Questions about the app
 
-A product can ship a guide for its AI: Framepal's is a folder of short English Markdown
-articles (`src/framepal/help/`) named by `help` in its profile. Every voice brain then gets
+A product can ship a guide for its AI: Jibwing's is a folder of short English Markdown
+articles (`src/jibwing/help/`) named by `help` in its profile. Every voice brain then gets
 `app_help`, which finds the best articles for a few English words, or opens one by its id,
 and answers in the conversation's language. Ask what it can do, where a setting lives
 or what to try ("can you check the sound here?", "how do I hide the preview?"). Its
@@ -804,15 +825,15 @@ so it can lag behind small interface tweaks.
 
 ## Android app
 
-The native Android client is Framepal's app: its build, screens, setup, audio routing and network
-binding are in [its guide](https://github.com/jordicor/framepal/blob/main/docs/app.md). The web
+The native Android client is Jibwing's app: its build, screens, setup, audio routing and network
+binding are in [its guide](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators/blob/main/docs/app.md). The web
 audio client instead requires its page to remain in the foreground; it is not an iOS camera gateway.
 An iPhone can use that web audio client with a computer-connected camera. Direct iPhone-to-Pocket
 bridging needs a native iOS implementation and has not been implemented.
 
 ## Conversation audio tools
 
-A native client that reports its audio devices (Framepal's Android app) lets the model route the
+A native client that reports its audio devices (Jibwing's Android app) lets the model route the
 conversation's microphone and speakers. The model receives the initial confirmed audio state
 and has three tools:
 

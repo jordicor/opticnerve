@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install ffmpeg (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ffmpeg
+
+      - name: Install ffmpeg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install ffmpeg --no-progress -y
+          # Chocolatey's ffmpeg.exe is a shim that runs the real one as a child process; stopping the
+          # shim would leave that child running, so the bridge refuses it. Put the real one first on PATH.
+          $ffmpeg = Get-ChildItem C:\ProgramData\chocolatey\lib\ffmpeg -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $ffmpeg) { throw "ffmpeg.exe not found in the Chocolatey package" }
+          Add-Content -Path $env:GITHUB_PATH -Value $ffmpeg.DirectoryName
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install
+        run: uv sync --extra vision --extra mcp --extra chatgpt --extra realtime --extra webrtc --extra companion --group dev
+
+      - name: Lint
+        run: uv run ruff check opticnerve tests
+
+      - name: Unit tests
+        run: uv run python -m unittest discover -s . -p "test_*.py" -t .
+
+      - name: CLI smoke test
+        shell: bash
+        env:
+          OPTICNERVE_HOME: ${{ runner.temp }}/bridge-home
+        run: |
+          uv run opticnerve --help
+          uv run opticnerve gesture-list
+          uv run opticnerve persona-list
+          uv run opticnerve move left --dry-run
+
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

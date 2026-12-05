@@ -1,0 +1,239 @@
+{
+  "_README": "Pan/tilt choreographies. Velocities are ONVIF ContinuousMove values in [-1, 1] (pan: left=-, right=+; tilt: up=+, down=-). 'seconds' is how long each step moves; 'pause' is a still hold after the step. Expressive gestures are designed so the sum of velocity x seconds is zero, so the head returns to where it started. Tune timings on your own camera by copying this file into your bridge home (opticnerve doctor shows where) and editing the entries you want to override.",
+  "look-behind": {
+    "description": "Turn around to look behind (~180 degrees). Calibrate 'pan'/'seconds' per camera.",
+    "steps": [
+      {"pan": 0.7, "tilt": 0.0, "seconds": 6.4, "pause": 0.3}
+    ]
+  },
+  "no": {
+    "description": "Shake the head: quick pans right and left, back to center.",
+    "steps": [
+      {"pan": 0.5, "tilt": 0.0, "seconds": 0.25},
+      {"pan": -0.5, "tilt": 0.0, "seconds": 0.5},
+      {"pan": 0.5, "tilt": 0.0, "seconds": 0.5},
+      {"pan": -0.5, "tilt": 0.0, "seconds": 0.5},
+      {"pan": 0.5, "tilt": 0.0, "seconds": 0.25}
+    ]
+  },
+  "yes": {
+    "description": "Nod: quick tilts up and down, back to center.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.5, "seconds": 0.25},
+      {"pan": 0.0, "tilt": -0.5, "seconds": 0.5},
+      {"pan": 0.0, "tilt": 0.5, "seconds": 0.5},
+      {"pan": 0.0, "tilt": -0.5, "seconds": 0.5},
+      {"pan": 0.0, "tilt": 0.5, "seconds": 0.25}
+    ]
+  },
+  "greet": {
+    "description": "A quick, happy double nod to say hello.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.45, "seconds": 0.2},
+      {"pan": 0.0, "tilt": -0.45, "seconds": 0.4},
+      {"pan": 0.0, "tilt": 0.45, "seconds": 0.4},
+      {"pan": 0.0, "tilt": -0.45, "seconds": 0.2}
+    ]
+  },
+  "bye": {
+    "description": "A little side-to-side wiggle, like waving goodbye.",
+    "steps": [
+      {"pan": 0.35, "tilt": 0.0, "seconds": 0.25},
+      {"pan": -0.35, "tilt": 0.0, "seconds": 0.5},
+      {"pan": 0.35, "tilt": 0.0, "seconds": 0.5},
+      {"pan": -0.35, "tilt": 0.0, "seconds": 0.25}
+    ]
+  },
+  "listen": {
+    "description": "Ears up: a small lift of the head while paying attention.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.3, "seconds": 0.3, "pause": 0.6},
+      {"pan": 0.0, "tilt": -0.3, "seconds": 0.3}
+    ]
+  },
+  "think": {
+    "description": "Look up and to the side while thinking, then come back.",
+    "steps": [
+      {"pan": -0.2, "tilt": 0.25, "seconds": 0.6, "pause": 1.2},
+      {"pan": 0.2, "tilt": -0.25, "seconds": 0.6}
+    ]
+  },
+  "curious": {
+    "description": "Hesitate, then lean in to look closer, then settle back.",
+    "steps": [
+      {"pan": 0.1, "tilt": 0.0, "seconds": 0.2, "pause": 0.3},
+      {"pan": -0.3, "tilt": 0.1, "seconds": 0.6, "pause": 0.8},
+      {"pan": 0.32, "tilt": -0.12, "seconds": 0.5}
+    ]
+  },
+  "shy": {
+    "description": "Look away and down slowly, peek back for a moment, then return.",
+    "steps": [
+      {"pan": 0.25, "tilt": -0.2, "seconds": 1.0, "pause": 0.8},
+      {"pan": -0.15, "tilt": 0.1, "seconds": 0.6, "pause": 0.6},
+      {"pan": -0.32, "tilt": 0.28, "seconds": 0.5}
+    ]
+  },
+  "sulk": {
+    "description": "Turn away in a huff and stay there a while, then slowly come back.",
+    "steps": [
+      {"pan": 0.5, "tilt": -0.1, "seconds": 1.2, "pause": 2.5},
+      {"pan": -0.3, "tilt": 0.06, "seconds": 2.0}
+    ]
+  },
+  "sad": {
+    "description": "Hang the head slowly, stay down a moment, then lift it again.",
+    "steps": [
+      {"pan": 0.0, "tilt": -0.25, "seconds": 1.2, "pause": 1.5},
+      {"pan": 0.0, "tilt": 0.25, "seconds": 1.2}
+    ]
+  },
+  "relief": {
+    "description": "A sigh of relief: sink a little, then straighten up.",
+    "steps": [
+      {"pan": 0.0, "tilt": -0.2, "seconds": 0.5, "pause": 0.3},
+      {"pan": 0.0, "tilt": 0.2, "seconds": 0.5}
+    ]
+  },
+  "startle": {
+    "description": "A quick jolt up in surprise, then settle.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.8, "seconds": 0.25, "pause": 0.3},
+      {"pan": 0.0, "tilt": -0.4, "seconds": 0.5}
+    ]
+  },
+  "giggle": {
+    "description": "Tiny fast side shakes, like a giggle.",
+    "steps": [
+      {"pan": 0.3, "tilt": 0.0, "seconds": 0.12},
+      {"pan": -0.3, "tilt": 0.0, "seconds": 0.24},
+      {"pan": 0.3, "tilt": 0.0, "seconds": 0.24},
+      {"pan": -0.3, "tilt": 0.0, "seconds": 0.24},
+      {"pan": 0.3, "tilt": 0.0, "seconds": 0.12}
+    ]
+  },
+  "sneeze": {
+    "description": "Wind up, sneeze downward, recover.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.3, "seconds": 0.5, "pause": 0.2},
+      {"pan": 0.0, "tilt": -0.9, "seconds": 0.3, "pause": 0.3},
+      {"pan": 0.0, "tilt": 0.3, "seconds": 0.4}
+    ]
+  },
+  "dizzy": {
+    "description": "Two little circles, as if dizzy.",
+    "steps": [
+      {"pan": 0.35, "tilt": 0.25, "seconds": 0.25},
+      {"pan": 0.35, "tilt": -0.25, "seconds": 0.25},
+      {"pan": -0.35, "tilt": -0.25, "seconds": 0.25},
+      {"pan": -0.35, "tilt": 0.25, "seconds": 0.25},
+      {"pan": 0.35, "tilt": 0.25, "seconds": 0.25},
+      {"pan": 0.35, "tilt": -0.25, "seconds": 0.25},
+      {"pan": -0.35, "tilt": -0.25, "seconds": 0.25},
+      {"pan": -0.35, "tilt": 0.25, "seconds": 0.25, "pause": 0.5}
+    ]
+  },
+  "stretch": {
+    "description": "Neck stretch: down-left, a slow diagonal sweep up-right, then settle.",
+    "steps": [
+      {"pan": -0.4, "tilt": -0.4, "seconds": 1.0, "pause": 0.4},
+      {"pan": 0.35, "tilt": 0.35, "seconds": 1.6, "pause": 0.4},
+      {"pan": -0.2, "tilt": -0.2, "seconds": 0.8, "pause": 0.2}
+    ]
+  },
+  "bored": {
+    "description": "Slow, small, lazy drift with long pauses, as if dozing off.",
+    "steps": [
+      {"pan": -0.15, "tilt": -0.1, "seconds": 1.2, "pause": 1.5},
+      {"pan": 0.12, "tilt": 0.05, "seconds": 1.0, "pause": 1.5},
+      {"pan": 0.075, "tilt": 0.0875, "seconds": 0.8, "pause": 1.0}
+    ]
+  },
+  "playful": {
+    "description": "Quick small wiggles tracing a little circle.",
+    "steps": [
+      {"pan": 0.4, "tilt": 0.3, "seconds": 0.2},
+      {"pan": 0.4, "tilt": -0.3, "seconds": 0.2},
+      {"pan": -0.4, "tilt": -0.3, "seconds": 0.2},
+      {"pan": -0.4, "tilt": 0.3, "seconds": 0.2},
+      {"pan": 0.4, "tilt": 0.3, "seconds": 0.2},
+      {"pan": -0.4, "tilt": -0.3, "seconds": 0.2}
+    ]
+  },
+  "happy-dance": {
+    "description": "Small celebratory bounces and wiggles.",
+    "steps": [
+      {"pan": 0.28, "tilt": 0.25, "seconds": 0.18},
+      {"pan": -0.28, "tilt": -0.25, "seconds": 0.18},
+      {"pan": 0.28, "tilt": 0.25, "seconds": 0.18},
+      {"pan": -0.28, "tilt": -0.25, "seconds": 0.18},
+      {"pan": 0.0, "tilt": 0.35, "seconds": 0.25},
+      {"pan": 0.0, "tilt": -0.35, "seconds": 0.25}
+    ]
+  },
+  "peek-left": {
+    "description": "Lean left for a quick peek, then return.",
+    "steps": [
+      {"pan": -0.32, "tilt": 0.04, "seconds": 0.65, "pause": 0.5},
+      {"pan": 0.32, "tilt": -0.04, "seconds": 0.65, "pause": 0.1}
+    ]
+  },
+  "peek-right": {
+    "description": "Lean right for a quick peek, then return.",
+    "steps": [
+      {"pan": 0.32, "tilt": 0.04, "seconds": 0.65, "pause": 0.5},
+      {"pan": -0.32, "tilt": -0.04, "seconds": 0.65, "pause": 0.1}
+    ]
+  },
+  "periscope": {
+    "description": "Duck down, rise up and scan a little like a tiny periscope.",
+    "steps": [
+      {"pan": 0.0, "tilt": -0.35, "seconds": 0.8, "pause": 0.2},
+      {"pan": 0.0, "tilt": 0.45, "seconds": 1.2, "pause": 0.3},
+      {"pan": -0.25, "tilt": 0.0, "seconds": 0.6, "pause": 0.1},
+      {"pan": 0.5, "tilt": 0.0, "seconds": 0.6, "pause": 0.1},
+      {"pan": -0.25, "tilt": 0.0, "seconds": 0.6, "pause": 0.1},
+      {"pan": 0.0, "tilt": -0.26, "seconds": 1.0, "pause": 0.2}
+    ]
+  },
+  "confused": {
+    "description": "A hesitant left/right/up twitch, like it heard something weird.",
+    "steps": [
+      {"pan": -0.25, "tilt": 0.08, "seconds": 0.3, "pause": 0.15},
+      {"pan": 0.45, "tilt": -0.08, "seconds": 0.3, "pause": 0.15},
+      {"pan": -0.2, "tilt": 0.12, "seconds": 0.3, "pause": 0.2},
+      {"pan": 0.0, "tilt": -0.12, "seconds": 0.3}
+    ]
+  },
+  "dramatic-gasp": {
+    "description": "Tiny recoil up and back, then a cautious re-center.",
+    "steps": [
+      {"pan": -0.2, "tilt": 0.45, "seconds": 0.45, "pause": 0.35},
+      {"pan": 0.18, "tilt": -0.405, "seconds": 0.5, "pause": 0.2}
+    ]
+  },
+  "look-around": {
+    "description": "Look left, then right, then back to the middle.",
+    "steps": [
+      {"pan": -0.35, "tilt": 0.0, "seconds": 2.8, "pause": 0.2},
+      {"pan": 0.35, "tilt": 0.0, "seconds": 5.6, "pause": 0.2},
+      {"pan": -0.35, "tilt": 0.0, "seconds": 2.8, "pause": 0.2}
+    ]
+  },
+  "fall-asleep": {
+    "description": "Droop slowly downward with a sleepy head catch. Ends looking down; use wake-up to return.",
+    "steps": [
+      {"pan": 0.0, "tilt": -0.15, "seconds": 1.5, "pause": 0.6},
+      {"pan": 0.0, "tilt": 0.2, "seconds": 0.25, "pause": 0.8},
+      {"pan": 0.0, "tilt": -0.15, "seconds": 2.0, "pause": 0.5}
+    ]
+  },
+  "wake-up": {
+    "description": "Rise back up after fall-asleep with a little stretch at the top.",
+    "steps": [
+      {"pan": 0.0, "tilt": 0.25, "seconds": 1.9, "pause": 0.3},
+      {"pan": -0.2, "tilt": 0.0, "seconds": 0.5, "pause": 0.2},
+      {"pan": 0.2, "tilt": 0.0, "seconds": 0.5}
+    ]
+  }
+}

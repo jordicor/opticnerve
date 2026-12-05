@@ -1,0 +1,26 @@
+name: Camera compatibility report
+description: Tell us how the bridge works with your camera
+labels: [compatibility]
+body:
+  - type: input
+    id: camera
+    attributes:
+      label: Camera model, hardware version and firmware
+    validations:
+      required: true
+  - type: checkboxes
+    id: works
+    attributes:
+      label: What works?
+      options:
+        - label: Snapshots / video (look, record)
+        - label: Pan/tilt (move, gesture)
+        - label: Speaker through go2rtc (sound, say)
+        - label: Microphone (listen)
+        - label: Privacy mode (privacy on/off)
+        - label: Status LED (led on/off)
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Auth variant that worked for the speaker, Third-Party Compatibility needed or not, anything surprising.

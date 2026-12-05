@@ -1,0 +1,30 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove IP addresses, usernames, passwords and anything personal from logs before posting.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you ran, what you expected and what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `opticnerve doctor --live --json`
+      render: json
+  - type: input
+    id: camera
+    attributes:
+      label: Camera model, hardware version and firmware
+      placeholder: Tapo C210 v2, firmware 1.4.x
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and Python version
+      placeholder: Windows 11 / Python 3.12

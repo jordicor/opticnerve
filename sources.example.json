@@ -1,0 +1,18 @@
+{
+  "_README": "Optional: copy to sources.json in your bridge home to name reusable inputs, then use --audio-source profile:NAME or --video-source profile:NAME. Relative file paths are inside the bridge home. Replays let you develop behaviors and games without standing in front of the camera.",
+  "laptop-mic": {
+    "media": "audio",
+    "source": "mic:default",
+    "description": "This computer's microphone (on Windows use mic:<index> from 'opticnerve mic-list')."
+  },
+  "living-room-replay": {
+    "media": "video",
+    "source": "loop-file:captures/living-room.mp4",
+    "description": "Loop a clip you recorded with 'opticnerve record' to test behaviors offline."
+  },
+  "voice-replay": {
+    "media": "audio",
+    "source": "loop-file:captures/voice-sample.wav",
+    "description": "Loop a recorded voice sample to test VAD, wake word and STT."
+  }
+}

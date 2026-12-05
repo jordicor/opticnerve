@@ -1,0 +1,22 @@
+{
+  "_README": "Optional: copy to cameras.json in your bridge home to drive several cameras. Select one with --camera NAME or OPTICNERVE_CAMERA_PROFILE. Passwords never go in this file (a \"password\" key is refused): password_file points to a text file next to it (relative paths are inside the bridge home), or, with OPTICNERVE_SECRET_STORE=keyring, leave password_file out and run 'opticnerve --camera NAME secrets set OPTICNERVE_CAMERA_PASSWORD'. A camera without either uses OPTICNERVE_CAMERA_PASSWORD. \"model\" (C210 or C200) picks the measured lens and head for the panorama; \"timezone\" (IANA name; default: this computer's) is the clock of the camera's place, for its quiet hours and times; \"place\" (default: the profile name) is where its people are at home (people add --place) and which cameras 'live --place NAME' runs together, \"room\" (default: the profile name) how the other cameras of its place name it, and \"recognize_people\": false turns off recognizing them at this camera, \"learn_from_talk\": false learning from its conversations and \"reachable\": false looking at it or turning it from another place; each camera keeps its own house in cameras/<name>/, and its place keeps the conversations and what the pet knows there (places/<place>/). Cameras run at the same time: one 'go2rtc start' serves them all, each under its go2rtc_stream (the profile name when left out). A camera behind a router's port forward sets the outside rtsp_port and onvif_port; the bridge sends every ONVIF request to host:onvif_port, whatever address the camera reports.",
+  "living-room": {
+    "host": "192.168.1.50",
+    "user": "CAMERA_ACCOUNT_USER",
+    "password_file": "living-room.pass.txt",
+    "model": "C210",
+    "rtsp_port": 554,
+    "onvif_port": 2020,
+    "rtsp_stream": "stream1",
+    "sensor_stream": "stream2",
+    "go2rtc_stream": "living_room"
+  },
+  "office": {
+    "host": "192.168.1.51",
+    "user": "CAMERA_ACCOUNT_USER",
+    "password_file": "office.pass.txt",
+    "model": "C200",
+    "timezone": "Europe/Madrid",
+    "go2rtc_stream": "office"
+  }
+}

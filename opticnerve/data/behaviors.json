@@ -1,0 +1,429 @@
+{
+  "_README": "Always-on pet behaviors (no LLM in the loop). Each rule reacts to one sensed event (or to 'tick', about once per second) when its guards hold, and runs its steps in order. 'kind': responsive rules run for every persona, lively ones only for personas with ambient life, ambient ones are idle life (never in quiet hours). A step tagged \"only\": \"lively\" or \"calm\" runs only for personas with or without ambient life. A say step may use {pet} and {owner} (the name of the owner enrolled with 'people add NAME --role owner'; the step is skipped while nobody is). See opticnerve/pet/rules.py for the full schema. Copy this file into your bridge home to replace or add rules by name; disable rules per persona in persona.json under behaviors.disabled.",
+  "rules": [
+    {
+      "name": "lens-blocked",
+      "description": "Someone covered the lens: grumble and shake the head; still blocked after 4 s, turn away in a huff.",
+      "on": "lens_blocked",
+      "priority": 90,
+      "cooldown_s": 15,
+      "actions": [
+        {"express": "annoyed", "only": "lively"},
+        {"phrase": "cant-see"},
+        {"wait_until_not": "lens_blocked", "timeout": 4, "only": "lively"},
+        {"sound": "hmph", "only": "lively"},
+        {"gesture": "sulk", "only": "lively"}
+      ]
+    },
+    {
+      "name": "lens-cleared",
+      "description": "The lens is clear again: relief.",
+      "on": "lens_clear",
+      "priority": 92,
+      "cooldown_s": 5,
+      "actions": [
+        {"express": "relieved", "only": "lively"},
+        {"phrase": "finally"}
+      ]
+    },
+    {
+      "name": "greet-morning",
+      "description": "Someone arrived after the room was empty, in the morning: good morning (and the owner's name, if known).",
+      "on": "person_arrived",
+      "priority": 71,
+      "cooldown_s": 120,
+      "cooldown_group": "greet",
+      "when": {"time": "05:00-12:00"},
+      "actions": [
+        {"gesture": "greet", "only": "lively"},
+        {"express": "attentive", "only": "calm"},
+        {"phrase": "good-morning"},
+        {"say": "{owner}!", "only": "lively"},
+        {"say": "{owner}.", "only": "calm"},
+        {"set_state": "attentive"}
+      ]
+    },
+    {
+      "name": "greet",
+      "description": "Someone arrived after the room was empty: hello (and the owner's name, if known).",
+      "on": "person_arrived",
+      "priority": 70,
+      "cooldown_s": 120,
+      "cooldown_group": "greet",
+      "actions": [
+        {"gesture": "greet", "only": "lively"},
+        {"express": "attentive", "only": "calm"},
+        {"phrase": "hello"},
+        {"say": "{owner}!", "only": "lively"},
+        {"say": "{owner}.", "only": "calm"},
+        {"set_state": "attentive"}
+      ]
+    },
+    {
+      "name": "goodbye",
+      "description": "The room emptied: say bye with a small wiggle.",
+      "on": "room_empty",
+      "priority": 60,
+      "cooldown_s": 120,
+      "actions": [
+        {"phrase": "bye"},
+        {"gesture": "bye", "only": "lively"},
+        {"set_state": "idle"}
+      ]
+    },
+    {
+      "name": "startle",
+      "description": "A loud noise: jump, gasp, then look confused.",
+      "on": "loud_noise",
+      "kind": "lively",
+      "priority": 85,
+      "cooldown_s": 20,
+      "actions": [
+        {"express": "surprised"},
+        {"wait": 0.4},
+        {"express": "confused"}
+      ]
+    },
+    {
+      "name": "shy-face",
+      "description": "A face very close to the lens: look away shyly.",
+      "on": "face_close",
+      "kind": "lively",
+      "priority": 50,
+      "cooldown_s": 60,
+      "actions": [
+        {"express": "shy"}
+      ]
+    },
+    {
+      "name": "hear-you",
+      "description": "Someone is talking while the pet is idle: a quick 'I hear you' chirp and ears up.",
+      "on": "voice_activity",
+      "states": ["idle"],
+      "priority": 20,
+      "cooldown_s": 30,
+      "actions": [
+        {"sound": "listening"},
+        {"gesture": "listen"},
+        {"set_state": "attentive"}
+      ]
+    },
+    {
+      "name": "curious-peek-left",
+      "description": "Something small moved at the left edge: peek that way.",
+      "on": "motion_edge",
+      "kind": "ambient",
+      "priority": 40,
+      "cooldown_s": 20,
+      "cooldown_group": "peek",
+      "when": {"match": {"side": "left"}, "max": {"arousal": 0.8}},
+      "actions": [
+        {"sound": "curious"},
+        {"gesture": "peek-left"}
+      ]
+    },
+    {
+      "name": "curious-peek-right",
+      "description": "Something small moved at the right edge: peek that way.",
+      "on": "motion_edge",
+      "kind": "ambient",
+      "priority": 40,
+      "cooldown_s": 20,
+      "cooldown_group": "peek",
+      "when": {"match": {"side": "right"}, "max": {"arousal": 0.8}},
+      "actions": [
+        {"sound": "curious"},
+        {"gesture": "peek-right"}
+      ]
+    },
+    {
+      "name": "idle-listen",
+      "description": "Idle life: a tiny ears-up.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 10,
+      "cooldown_s": [30, 120],
+      "cooldown_group": "idle",
+      "when": {"probability": 0.15, "max": {"arousal": 0.6}},
+      "actions": [
+        {"gesture": "listen"}
+      ]
+    },
+    {
+      "name": "idle-chirp",
+      "description": "Idle life: a little chirp and a giggle wiggle.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 10,
+      "cooldown_s": [30, 120],
+      "cooldown_group": "idle",
+      "when": {"probability": 0.1, "max": {"arousal": 0.6}},
+      "actions": [
+        {"sound": "chirp"},
+        {"gesture": "giggle"}
+      ]
+    },
+    {
+      "name": "idle-bored",
+      "description": "Idle life (rare): a slow lazy drift.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 10,
+      "cooldown_s": [30, 120],
+      "cooldown_group": "idle",
+      "when": {"probability": 0.03, "max": {"arousal": 0.6}},
+      "actions": [
+        {"gesture": "bored"}
+      ]
+    },
+    {
+      "name": "idle-periscope",
+      "description": "Idle life (rare): duck and scan like a tiny periscope.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 10,
+      "cooldown_s": [30, 120],
+      "cooldown_group": "idle",
+      "when": {"probability": 0.03, "max": {"arousal": 0.6}},
+      "actions": [
+        {"gesture": "periscope"}
+      ]
+    },
+    {
+      "name": "idle-look-around",
+      "description": "Idle life (rare): look left, right and back.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 10,
+      "cooldown_s": [30, 120],
+      "cooldown_group": "idle",
+      "when": {"probability": 0.03, "max": {"arousal": 0.6}},
+      "actions": [
+        {"gesture": "look-around"}
+      ]
+    },
+    {
+      "name": "sneeze",
+      "description": "Easter egg: a sneeze, about once or twice a day.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle", "attentive"],
+      "priority": 15,
+      "cooldown_s": [25200, 43200],
+      "when": {"probability": 0.01},
+      "actions": [
+        {"sound": "sneeze"},
+        {"gesture": "sneeze"}
+      ]
+    },
+    {
+      "name": "bored-phrase",
+      "description": "Boredom, step 1: complain.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 21,
+      "cooldown_s": 900,
+      "when": {"min": {"boredom": 0.55}},
+      "actions": [
+        {"phrase": "bored"}
+      ]
+    },
+    {
+      "name": "bored-gesture",
+      "description": "Boredom, step 2: a slow lazy drift.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 22,
+      "cooldown_s": 900,
+      "when": {"min": {"boredom": 0.7}},
+      "actions": [
+        {"gesture": "bored"}
+      ]
+    },
+    {
+      "name": "bored-yawn",
+      "description": "Boredom, step 3: yawn.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 23,
+      "cooldown_s": 900,
+      "when": {"min": {"boredom": 0.82}},
+      "actions": [
+        {"express": "sleepy"}
+      ]
+    },
+    {
+      "name": "sleep-bored",
+      "description": "Boredom, step 4: nap.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["idle"],
+      "priority": 24,
+      "cooldown_s": 1800,
+      "cooldown_group": "sleep",
+      "when": {"min": {"boredom": 0.92}, "min_duration": 300},
+      "actions": [
+        {"sound": "yawn"},
+        {"gesture": "fall-asleep"},
+        {"sleep": true}
+      ]
+    },
+    {
+      "name": "sleep-tired",
+      "description": "Out of energy: nap.",
+      "on": "tick",
+      "kind": "lively",
+      "states": ["idle"],
+      "priority": 25,
+      "cooldown_s": 1800,
+      "cooldown_group": "sleep",
+      "when": {"max": {"energy": 0.15}, "min_duration": 300},
+      "actions": [
+        {"sound": "yawn"},
+        {"phrase": "good-night"},
+        {"gesture": "fall-asleep"},
+        {"sleep": true}
+      ]
+    },
+    {
+      "name": "sleep-dark",
+      "description": "The room has been dark for a while: good night.",
+      "on": "tick",
+      "states": ["idle", "attentive"],
+      "priority": 30,
+      "cooldown_s": 600,
+      "cooldown_group": "sleep",
+      "when": {"conditions": {"dark": true, "lens_blocked": false}, "min_duration": 300},
+      "actions": [
+        {"sound": "yawn", "only": "lively"},
+        {"phrase": "good-night"},
+        {"gesture": "fall-asleep"},
+        {"sleep": true}
+      ]
+    },
+    {
+      "name": "sleep-quiet-hours",
+      "description": "Quiet hours and nothing moving for 2 minutes: sleep (silently).",
+      "on": "tick",
+      "states": ["idle", "attentive"],
+      "priority": 31,
+      "cooldown_s": 600,
+      "cooldown_group": "sleep",
+      "when": {"quiet_hours": true, "conditions": {"motion": false}, "min_duration": 120},
+      "actions": [
+        {"gesture": "fall-asleep"},
+        {"sleep": true}
+      ]
+    },
+    {
+      "name": "snore",
+      "description": "A soft snore now and then during a daytime nap.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["sleeping"],
+      "priority": 5,
+      "cooldown_s": [180, 600],
+      "when": {"probability": 0.05},
+      "actions": [
+        {"sound": "snore"}
+      ]
+    },
+    {
+      "name": "wake-requested",
+      "description": "Explicit wake-up (pet-wake): works even in privacy sleep and quiet hours.",
+      "on": "wake_request",
+      "states": ["sleeping"],
+      "priority": 99,
+      "actions": [
+        {"wake": true},
+        {"gesture": "wake-up"},
+        {"phrase": "hello"}
+      ]
+    },
+    {
+      "name": "wake-event-morning",
+      "description": "Woken in the morning by someone arriving, a loud noise or the lights.",
+      "on": ["person_arrived", "loud_noise", "light"],
+      "states": ["sleeping"],
+      "priority": 66,
+      "cooldown_s": 600,
+      "cooldown_group": "wake",
+      "when": {"quiet_hours": false, "time": "05:00-12:00"},
+      "actions": [
+        {"wake": true},
+        {"gesture": "wake-up"},
+        {"gesture": "stretch", "only": "lively"},
+        {"phrase": "good-morning"}
+      ]
+    },
+    {
+      "name": "wake-event",
+      "description": "Woken by someone arriving, a loud noise or the lights.",
+      "on": ["person_arrived", "loud_noise", "light"],
+      "states": ["sleeping"],
+      "priority": 65,
+      "cooldown_s": 600,
+      "cooldown_group": "wake",
+      "when": {"quiet_hours": false},
+      "actions": [
+        {"wake": true},
+        {"gesture": "wake-up"},
+        {"gesture": "stretch", "only": "lively"},
+        {"phrase": "hello"}
+      ]
+    },
+    {
+      "name": "wake-morning",
+      "description": "Morning (and quiet hours are over): wake up. The only wake-up besides pet-wake during privacy sleep.",
+      "on": "tick",
+      "states": ["sleeping"],
+      "priority": 64,
+      "cooldown_s": 600,
+      "cooldown_group": "wake",
+      "when": {"quiet_hours": false, "time": "06:00-11:00", "min_duration": 1800},
+      "actions": [
+        {"wake": true},
+        {"gesture": "wake-up"},
+        {"gesture": "stretch", "only": "lively"},
+        {"phrase": "good-morning"}
+      ]
+    },
+    {
+      "name": "wake-rested",
+      "description": "A daytime nap ends once energy is back.",
+      "on": "tick",
+      "kind": "ambient",
+      "states": ["sleeping"],
+      "priority": 63,
+      "cooldown_s": 600,
+      "cooldown_group": "wake",
+      "when": {"min": {"energy": 0.95}, "conditions": {"dark": false}, "min_duration": 1200},
+      "actions": [
+        {"wake": true},
+        {"gesture": "wake-up"},
+        {"gesture": "stretch"},
+        {"sound": "chirp"}
+      ]
+    }
+  ],
+  "sequences": {
+    "hatch": [
+      {"gesture": "fall-asleep"},
+      {"wait": 1.5},
+      {"gesture": "wake-up"},
+      {"gesture": "look-around"},
+      {"sound": "chirp"},
+      {"phrase": "hello"},
+      {"express": "happy", "only": "lively"},
+      {"express": "agree", "only": "calm"}
+    ]
+  }
+}

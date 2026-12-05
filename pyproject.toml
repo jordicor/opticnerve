@@ -1,0 +1,81 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "opticnerve"
+dynamic = ["version"]
+description = "The shared Python engine connecting cameras to AI: perception, voice, movement, memory, recording and home companions."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+authors = [{ name = "Jordi Cor" }]
+keywords = ["tapo", "onvif", "ptz", "go2rtc", "ai-agent", "mcp", "ai-pet", "companion-robot", "gimbal", "osmo-pocket-3", "ai-camera-operator"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Home Automation",
+    "Topic :: Multimedia :: Video :: Capture",
+]
+dependencies = [
+    "ai-json-cleanroom @ https://github.com/jordicor/ai-json-cleanroom/archive/5a05c07e091252a5428943d4c6128678d0864a3d.zip",
+    "python-dotenv>=1.0.1,<2",
+    "requests>=2.32,<3",
+    "onvif-zeep>=0.2.12,<1",
+    "platformdirs>=4,<5",
+    # Windows has no IANA time zone database of its own (camera profiles name the zone of their place).
+    "tzdata>=2024.1; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+chatgpt = ["PyJWT[crypto]>=2.10,<3", "filelock>=3.13,<5", "pywin32>=306; sys_platform == 'win32'"]
+# OPTICNERVE_SECRET_STORE=keyring: passwords in Windows Credential Manager, macOS Keychain or a Linux desktop keyring.
+keyring = ["keyring>=25,<26"]
+vision = ["opencv-python>=4.10,<5", "numpy>=1.26,<3", "scipy>=1.11,<2"]
+pocket3 = ["comtypes>=1.4,<2; sys_platform == 'win32'", "pygrabber==0.2; sys_platform == 'win32'"]
+native = ["pytapo>=3.4.20,<4"]
+wake = ["openwakeword>=0.6,<1", "onnxruntime>=1.18,<2", "pvporcupine>=3.0,<4"]
+mcp = ["mcp>=2.3,<3"]
+realtime = ["websockets>=13,<18"]
+companion = ["websockets>=13,<18", "bleak>=2,<3", "av<19", "opencv-python>=4.10,<5", "numpy>=1.26,<3"]
+audio-processing = ["pywebrtc-audio==0.2.0", "webrtcvad-wheels==2.0.14.post1", "numpy>=1.26,<3", "av<19"]
+webrtc = ["aiortc>=1.16,<2"]
+# faster-whisper 1.x decodes with av.open(metadata_errors=...), removed in PyAV 19.
+local-stt = ["faster-whisper>=1.1,<2", "av<19", "psutil>=5.9,<8"]
+stt-server = [
+    "opticnerve[local-stt]",
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.32,<1",
+    "python-multipart>=0.0.12,<1",
+]
+
+[project.scripts]
+opticnerve = "opticnerve.cli:main"
+
+[dependency-groups]
+dev = ["ruff>=0.6"]
+
+[tool.hatch.version]
+path = "opticnerve/__init__.py"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["opticnerve"]
+
+[tool.hatch.build.targets.sdist]
+include = ["opticnerve", "tests", "docs", "README*", "LICENSE", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "pyproject.toml", "uv.lock", ".env.example", "*.example.json"]
+
+[tool.uv.sources]
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E9", "F", "I"]

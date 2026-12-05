@@ -1,0 +1,51 @@
+# Secrets and personal config (normally they live in the bridge home, outside the repo)
+.env
+cameras.json
+sources.json
+# Password files for setup --password-file (camera.pass.txt, tplink-password.txt, ...)
+*pass*.txt
+*.token
+# Companion pairing files (server URL and token) and release signing keys
+*pairing*.json
+*.jks
+*.keystore
+*.p12
+*keystore*.properties
+go2rtc.yaml
+
+# Bridge-home content, in case OPTICNERVE_HOME points at the checkout root.
+# Anchored with "/" so they never hide package folders such as opticnerve/data/personas/.
+/captures/
+/runtime/
+/voicelines/
+/sounds/
+/datasets/
+/models/
+/bin/
+/personas/
+/memory/
+/people/
+/house/
+/talk/
+/cameras/
+chatgpt-accounts/
+/behaviors.json
+/gestures.json
+/state.json
+
+# Python / tooling
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/
+.ruff_cache/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Old in-repo runtime folder from before the bridge home existed
+/.runtime/

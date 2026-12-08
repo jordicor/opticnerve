@@ -21,7 +21,7 @@ Sie läuft auf deinem Computer als Kommandozeilenwerkzeug und als MCP-Server. Si
 Zwei Projekte desselben Autors nutzen Opticnerve als Engine. Wenn dir ein fertiges Produkt lieber ist als ein Baukasten, fang mit einem davon an:
 
 - **Jibwing**: Filme dich mit einer DJI Osmo Pocket 3, während eine KI in deinen Kopfhörern mit der Kamera den Bildausschnitt bestimmt, aufnimmt und Motive verfolgt. Eine Android-App plus ein Server, den du selbst betreibst.
-- **Camkin**: ein Begleiter und Wächter für dein Zuhause, der in einer schwenkbaren Tapo-Kamera wohnt. Er dreht sich zu dem, der ihn ruft, plaudert, spielt, behält das Haus im Blick und lernt seine Menschen kennen, wenn sie das möchten.
+- [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): ein Begleiter und Wächter für dein Zuhause, der in einer schwenkbaren Tapo-Kamera wohnt. Er dreht sich zu dem, der ihn ruft, plaudert, spielt, behält das Haus im Blick und lernt seine Menschen kennen, wenn sie das möchten.
 
 Beide sind kleine Pakete auf Basis dieser Engine, jeweils mit eigenem Profil, eigener Dokumentation und eigener App. [Wie sie zusammenpassen](docs/product-architecture.md) (auf Englisch).
 
@@ -31,7 +31,7 @@ Beide sind kleine Pakete auf Basis dieser Engine, jeweils mit eigenem Profil, ei
 flowchart LR
     camera["Kamera<br/>Tapo C210 oder C200,<br/>DJI Osmo Pocket 3"] <-->|"Video, Ton,<br/>Kopf, Lautsprecher"| engine["Opticnerve<br/>auf deinem Computer"]
     engine <-->|"MCP, Echtzeit-Sprache,<br/>Cloud- oder lokale Modelle"| brain["Die KI deiner Wahl<br/>Claude, Gemini, GPT,<br/>Grok, Ollama-Modelle"]
-    project["Dein Projekt<br/>(oder Jibwing, Camkin)"] -->|"Profil, Befehle"| engine
+    project["Dein Projekt<br/>(oder Jibwing, MyCamIsAlive)"] -->|"Profil, Befehle"| engine
 ```
 
 Die Kamera ist der Körper, das KI-Modell das Gehirn. Opticnerve macht aus den Streams der Kamera etwas, das ein Modell nutzen kann, etwa ein frisches Standbild, ein Transkript, einen Lautstärkepegel oder ein erkanntes Gesicht, und setzt die Entscheidungen des Modells in Bewegung und Ton um. Du kannst das Gehirn wechseln, ohne den Körper anzufassen.

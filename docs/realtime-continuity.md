@@ -1,6 +1,6 @@
 # Long voice conversations
 
-Pocket/Jibwing and C210/Camkin use the same `RealtimeSession`. A provider's
+Pocket/Jibwing and C210/MyCamIsAlive use the same `RealtimeSession`. A provider's
 connection or session limit does not create a new local camera conversation.
 
 | Provider | Continuation |

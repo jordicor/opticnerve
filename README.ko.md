@@ -21,7 +21,7 @@ AI 모델은 이미 이미지를 보고 말로 대화할 수 있어요. 하지�
 같은 개발자가 만든 두 프로젝트가 Opticnerve를 엔진으로 써요. 도구 모음보다 완성된 제품을 원한다면 둘 중 하나로 시작하세요.
 
 - **Jibwing**: DJI Osmo Pocket 3로 나를 촬영하는 동안, 이어폰 속 AI가 카메라로 구도를 잡고, 녹화하고, 추적해요. Android 앱과 직접 운영하는 서버로 이루어져 있어요.
-- **Camkin**: 팬·틸트 Tapo 카메라 안에 사는 집의 친구이자 지킴이예요. 부르는 사람 쪽으로 돌아보고, 이야기하고, 놀고, 집을 지켜보고, 함께 사는 사람들이 원하면 그 사람들을 알아 가요.
+- [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): 팬·틸트 Tapo 카메라 안에 사는 집의 친구이자 지킴이예요. 부르는 사람 쪽으로 돌아보고, 이야기하고, 놀고, 집을 지켜보고, 함께 사는 사람들이 원하면 그 사람들을 알아 가요.
 
 둘 다 이 엔진 위에 얹은 작은 패키지로, 각자의 프로필, 문서, 앱을 가지고 있어요. [서로 어떻게 맞물리는지](docs/product-architecture.md)(영어).
 
@@ -31,7 +31,7 @@ AI 모델은 이미 이미지를 보고 말로 대화할 수 있어요. 하지�
 flowchart LR
     camera["카메라<br/>Tapo C210 또는 C200,<br/>DJI Osmo Pocket 3"] <-->|"영상, 소리,<br/>헤드, 스피커"| engine["Opticnerve<br/>내 컴퓨터에서 실행"]
     engine <-->|"MCP, 실시간 음성,<br/>클라우드 또는 로컬 모델"| brain["직접 고른 AI<br/>Claude, Gemini, GPT,<br/>Grok, Ollama 모델"]
-    project["내 프로젝트<br/>(또는 Jibwing, Camkin)"] -->|"프로필, 명령"| engine
+    project["내 프로젝트<br/>(또는 Jibwing, MyCamIsAlive)"] -->|"프로필, 명령"| engine
 ```
 
 카메라는 몸이고 AI 모델은 두뇌예요. Opticnerve는 카메라의 스트림을 방금 찍은 정지 이미지, 받아 적은 대화, 소리 크기, 알아본 얼굴처럼 모델이 쓸 수 있는 것으로 바꾸고, 모델의 결정을 움직임과 소리로 바꿔요. 몸은 그대로 두고 두뇌만 바꿀 수 있어요.

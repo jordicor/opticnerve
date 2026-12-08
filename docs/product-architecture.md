@@ -2,12 +2,12 @@
 
 [Opticnerve](https://github.com/jordicor/opticnerve) is the shared Python engine.
 [Jibwing](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators) focuses on filming, with an Android
-app and a recording companion profile. [Camkin](https://github.com/jordicor/camkin)
+app and a recording companion profile. [MyCamIsAlive](https://github.com/jordicor/mycamisalive)
 focuses on the home: conversation, guardian behavior, games and personality.
 
 Both products are small Python packages that require **Opticnerve 0.3.0 exactly**.
 They do not contain copies of the engine. `jibwing start` runs the engine's
-`companion` command; `camkin start` runs `live`. All existing engine commands stay
+`companion` command; `mycamisalive start` runs `live`. All existing engine commands stay
 available through either product name, subject to the connected camera's capabilities.
 The products provide role instructions and default personas; your saved name/persona
 still takes precedence. This is a difference in focus, not paid feature tiers.

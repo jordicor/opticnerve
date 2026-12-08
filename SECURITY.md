@@ -1,7 +1,7 @@
 # Security
 
 Opticnerve runs on your computer or server and controls your camera. Jibwing can
-connect a camera through your Android phone; Camkin usually runs on the home LAN.
+connect a camera through your Android phone; MyCamIsAlive usually runs on the home LAN.
 
 ## Threat model in one paragraph
 

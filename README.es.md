@@ -21,7 +21,7 @@ Funciona en tu ordenador como herramienta de línea de comandos y como servidor 
 Dos proyectos del mismo autor usan Opticnerve como motor. Si prefieres un producto terminado a un kit de herramientas, empieza por uno de ellos:
 
 - **Jibwing**: grábate con una DJI Osmo Pocket 3 mientras una IA en tus auriculares encuadra, graba y hace seguimiento con la cámara. Una app de Android más un servidor que montas tú.
-- **Camkin**: un compañero y guardián para casa dentro de una cámara motorizada Tapo. Se gira hacia quien lo llama, conversa, juega, cuida de la casa y llega a conocer a su gente, si esa gente quiere.
+- [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): un compañero y guardián para casa dentro de una cámara motorizada Tapo. Se gira hacia quien lo llama, conversa, juega, cuida de la casa y llega a conocer a su gente, si esa gente quiere.
 
 Cada uno es un paquete pequeño sobre este motor, con su propio perfil, documentación y app. [Cómo encajan](docs/product-architecture.md) (en inglés).
 
@@ -31,7 +31,7 @@ Cada uno es un paquete pequeño sobre este motor, con su propio perfil, document
 flowchart LR
     camera["Cámara<br/>Tapo C210 o C200,<br/>DJI Osmo Pocket 3"] <-->|"vídeo, sonido,<br/>cabeza, altavoz"| engine["Opticnerve<br/>en tu ordenador"]
     engine <-->|"MCP, voz en tiempo real,<br/>modelos en la nube o locales"| brain["La IA que elijas<br/>Claude, Gemini, GPT,<br/>Grok, modelos de Ollama"]
-    project["Tu proyecto<br/>(o Jibwing, Camkin)"] -->|"perfil, comandos"| engine
+    project["Tu proyecto<br/>(o Jibwing, MyCamIsAlive)"] -->|"perfil, comandos"| engine
 ```
 
 La cámara es el cuerpo y el modelo de IA es el cerebro. Opticnerve convierte lo que capta la cámara en cosas que un modelo puede usar, como una imagen recién tomada, una transcripción, un nivel de sonido o una cara reconocida, y convierte las decisiones del modelo en movimiento y sonido. Puedes cambiar de cerebro sin tocar el cuerpo.

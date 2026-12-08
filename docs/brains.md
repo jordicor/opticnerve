@@ -342,15 +342,18 @@ same once on start, and in the morning adds what the night left in the diary.
 `--mind-fast` asks the ChatGPT plan for its Fast mode (`service_tier: priority`, the field
 Codex sends), which uses the plan 2.5 times faster. After
 three failed turns in a row (no answer, an unusable one, an unreachable camera) the mind
-stops and the pet goes on without it (`mind_stopped`).
+stops and so does the whole run, with that error (`mind_stopped`): a guardian that no longer
+looks must not seem to keep watch.
 
-With the mind on, the pet keeps watch through the night instead of going to sleep: the
-rules `sleep-quiet-hours`, `sleep-dark` and `sleep-tired` are left out (daytime naps out of
-boredom stay). When the light changes the bridge itself writes it to the diary with the
-time, so the dawn (night vision turning back to color) is recorded even if the model says
-nothing. In the four hours after quiet hours end, the first time someone is around, the
-situation carries a `night_summary` (light changes and the last notes) and the pet may tell
-it in one sentence; once told, it is marked in the diary and not offered again.
+With the mind on, the pet keeps watch instead of going to sleep: the rules
+`sleep-quiet-hours`, `sleep-dark`, `sleep-tired` and `sleep-bored` are left out (the mind does
+not look while the pet sleeps, and an empty house is when it gets bored). When the light
+changes the bridge itself writes it to the diary with the time, so the dawn (night vision
+turning back to color) is recorded even if the model says nothing. In the four hours after
+quiet hours end, the first time someone is around, the situation carries a `night_summary`
+of the diary since quiet hours began, before midnight too (light changes, the times someone
+was in view and the last notes) and the pet may tell it in one sentence; once told, it is
+marked in the diary and not offered again.
 
 It also gets `sound` (the background noise and the loudest moment of the last minute, ten
 minutes and hour, in dBFS; a loud noise in `recent_events` says how many dB it stood out)

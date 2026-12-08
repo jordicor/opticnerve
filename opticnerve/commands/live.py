@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 from .. import paths, pin
 from ..config import REALTIME_PROVIDERS, Config, camera_place, camera_places, load_camera_profiles
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..media import parse_media_source
 from ..mind.arrival import ARRIVAL_MODES
 from ..mind.brain import DEFAULT_CHATGPT_MODEL, DEFAULT_REASONING_EFFORT, MIND_BRAINS, REASONING_EFFORTS
@@ -38,7 +39,7 @@ HEARD_CONTEXT_HOURS = 12.0
 
 LIVE_HELP = (
     "Run the pet and let it talk: it lives as in 'pet' (local senses, no AI, nothing leaves this machine) and, "
-    "when someone speaks, pauses and holds a realtime conversation (Gemini Live, OpenAI Realtime or xAI) with its "
+    "when someone speaks, pauses and holds a realtime conversation (Gemini Live, OpenAI Realtime, xAI or ElevenLabs Agents) with its "
     "voice, head and sounds. After --idle-timeout seconds without talking it goes back to being a pet and waits "
     "for the next voice, unless --proactive-vision keeps visual observations active. Room audio (and pictures "
     "when requested, or periodically with --proactive-vision) goes to the provider only while a "
@@ -93,6 +94,8 @@ def live_cameras(config: Config, args: argparse.Namespace) -> List[Config]:
                 persona=config.persona,
                 pet_name=camera.pet_name or config.pet_name,
                 product_instructions=config.product_instructions,
+                product_help=config.product_help,
+                product_app_languages=config.product_app_languages,
                 elevenlabs_voice_ids=config.elevenlabs_voice_ids,
             )
         if (camera.camera_profile, camera.place) != (name, place):
@@ -181,6 +184,11 @@ class LiveCamera:
         self.config = config
         self.args = args
         self.hub = hub
+        self.control = None
+        self.ready = threading.Event()
+        self.hands = threading.Lock()
+        self.gaze = self.conversations = self.present_people = None
+        self.presets = []
         self.name = camera_name(config)
         self.log = hub.log_for(self.name)
         self.mind_brain = mind_brain
@@ -223,21 +231,21 @@ class LiveCamera:
         self.levels = SoundLevels()
         self.heard = SoundClips(config.camera_profile)
         self.heard_tools = args.keep_sounds or bool(self.heard.entries())
-        self.transcribe = local_transcriber(config, config.language) if args.open_on in ("attention", "name") else None
+        self.transcribe = local_transcriber(config, config.language)
         if args.open_on == "name" and self.transcribe is None:
             raise ConfigError(
                 "--open-on name listens for the pet's name and needs a local STT (local-whisper or OPTICNERVE_STT_URL): "
-                "run 'opticnerve setup --hearing'"
+                f"run '{cli_name()} setup --hearing'"
             )
-        if self.transcribe is not None:
+        if self.transcribe is not None and args.open_on != "voice":
             # The included test clip is heard once now: the model is loaded and has run, so the first name check
             # is quick and a model that cannot run (a missing GPU library) fails before anything moves.
             with wave.open(str(paths.data_file("hearing") / f"check.{config.language}.wav"), "rb") as clip:
                 self.transcribe(clip.readframes(clip.getnframes()), clip.getframerate())
         # A discreet pet does not fidget either: no idle life, and the mind's looks have a purpose.
-        self.rules, self.replaced_rules = live_rules(
-            load_rules(config, idle_life=not args.discreet), keep_watch=mind_brain is not None
-        )
+        rules = load_rules(config, idle_life=not args.discreet)
+        self.rules, self.replaced_rules = live_rules(rules, keep_watch=mind_brain is not None)
+        self.watch_rules, _ = live_rules(rules, keep_watch=True)
         self.video_source = args.video_source or config.video_source
         self.audio_source = args.audio_source or config.audio_source
         validate_source_file(parse_media_source(self.video_source, "video"))
@@ -249,6 +257,43 @@ class LiveCamera:
         self.engine: Any = None
         # Whether long turns of the head get a soft sound in conversations (the movement_sounds tool switches it).
         self.move_sounds = MoveSounds()
+
+    def mode_changed(self, mode):
+        if mode == "privacy":
+            self.ready.clear()
+            self.vision.set_enabled(False)
+            if self.conversations:
+                self.conversations.stop()
+            if self.mind:
+                self.mind.stop()
+            self.engine.stop()
+        elif mode == "quiet" and self.conversations and not self.muted:
+            self.conversations.end_current(unless_named=True)
+        elif mode == "guardian":
+            self.end_conversation()
+            if self.engine.state == "sleeping":
+                self.engine.wake()
+
+    def end_conversation(self, game=None):
+        if self.conversations and not self.muted:
+            self.conversations.end_current(game)
+
+    def _voice_allowed(self):
+        return (
+            self.control.mode == "companion" or (self.control.mode == "quiet" and self.transcribe is not None)
+        ) and not self.control.playing()
+
+    def _record_event(self, event):
+        from ..panel.live_control import EVENTS
+
+        entry = EVENTS.get(event.kind)
+        if entry:
+            kind, text = entry
+            if kind == "someone" and self.present_people:
+                seen = self.present_people()
+                if seen and seen.seen and seen.only_guests and not seen.unclear:
+                    kind, text = "stranger", "Someone unrecognized came into view"
+            self.control.diaries[self.name].append(text, self.config.now(), kind=kind)
 
     def _turn_sound(self) -> None:
         """A soft sound as the head turns back to whoever talks, when movement sounds are on and the pet is quiet."""
@@ -273,6 +318,7 @@ class LiveCamera:
     def open(self, stack: ExitStack) -> None:
         from ..body import Body, DiscreetBody, FrameStream, RecordingBody, body_lease
         from ..live import VOICE_VOLUME_FILE, Attention, SharedVoice, VoiceVolume, print_record
+        from ..mind.house import HouseMap
         from ..mind.loop import InnerMind
         from ..mind.panorama import plan_labeler
         from ..pet.engine import PetEngine, wake_request_file
@@ -312,9 +358,17 @@ class LiveCamera:
             "audio_processor": self.processor,
         }
         stack.enter_context(body_lease(config, speaker=not self.muted))
+        if self.control.senses_closed:
+            return
+        _cover_camera(self.control, config, args, False)
+        # The camera is this process's now: the recordings past their days go (a reader never erases them).
+        self.heard.expire()
+        if self.control.senses_closed:
+            return
         # People are recognized on the keyframes of the main stream: sharp, and almost no work to decode. A scan or
         # a recheck of the inner mind borrows that stream (the camera serves three at a time).
         self.keyframes = None
+        self.household: Optional[Callable[[], Optional[bool]]] = None
         from_camera = parse_media_source(self.video_source, "video").kind == "camera"
         if self.recognizer is not None and from_camera:
             width, height = RECOGNITION_SIZE
@@ -330,11 +384,17 @@ class LiveCamera:
                     keep=RECOGNITION_FRAMES,
                 )
 
-            self.keyframes = KeyframeFeed(keyframe_stream)
-            stack.callback(self.keyframes.close)
+            with self.control.lock:
+                if self.control.senses_closed:
+                    return
+                self.keyframes = KeyframeFeed(keyframe_stream)
+                stack.callback(self.keyframes.close)
         # While this 'live' holds the camera, it tells the other places whether images are off here.
-        mark_vision(config.camera_profile, self.vision.mode)
-        stack.callback(mark_vision, config.camera_profile, "on-demand")
+        with self.control.lock:
+            if self.control.senses_closed:
+                return
+            mark_vision(config.camera_profile, self.vision.mode)
+        stack.callback(lambda: mark_vision(config.camera_profile, "off" if self.control.senses_closed else "on-demand"))
         # The camera speaker, shared by the pet's sounds and the conversations; never opened with --mute.
         self.voice: Any = None
         self.voice_volume: Any = None
@@ -381,7 +441,13 @@ class LiveCamera:
                 muted=self.muted or args.discreet,
                 # Only a camera limits its streams; a file lent and opened again would start over.
                 still_camera=self._lent_still_camera if self.keyframes is not None and from_camera else None,
+                # "Close your eyes" in a conversation closes the mind's eyes too.
+                vision=self.vision,
+                initiative=lambda: self.control.mode == "companion" and not self.control.playing(),
             )
+            self.mind.diary = self.control.diaries[self.name]
+        self.house_map = self.mind.map if self.mind else HouseMap(config.camera_profile)
+        self.heard = self.control.heard[self.name]
         self.keeper = None
         if args.keep_sounds:
             # Never while a conversation is open: the engine is paused then, and conversations are not recorded.
@@ -389,7 +455,9 @@ class LiveCamera:
             self.keeper = ClipKeeper(
                 self.heard,
                 body.audio,
-                allowed=self.hub.unpaused_since,
+                allowed=lambda start: (
+                    self.control.keep_sounds and not self.control.senses_closed and self.hub.unpaused_since(start)
+                ),
                 log=self.log,
                 wall_clock=config.now,
             )
@@ -398,6 +466,9 @@ class LiveCamera:
         ]
 
         def on_event(event: Any) -> None:
+            if self.control.mode == "privacy":
+                return
+            self._record_event(event)
             for observe in observers:
                 observe(event)
 
@@ -410,14 +481,20 @@ class LiveCamera:
             log=self.log,
             verbose=not args.quiet,
             wake_request_file=wake_request_file(config.camera_profile),
-            on_event=on_event if observers else None,
+            on_event=on_event,
+            mode=lambda: self.control.mode,
+            watch_rules=self.watch_rules,
         )
         # This camera at the voice arbiter of its place (its own voice: with --dry-run-body the body only
         # pretends to play the pet's sounds, the conversations still speak; muted, it never plays), and in the
         # place's mosaic.
+        with self.control.lock:
+            if self.control.senses_closed:
+                return
+            self.microphone = body.audio()
         self.seat = self.hub.arbiter.seat(
             self.name,
-            body.audio(),
+            self.microphone,
             (lambda: False) if self.voice is None else self.voice.speaking,
             (lambda seconds: 0.0) if self.voice is None else self.voice.recent_level,
             None if self.watch is None else Attention(self.watch, "").looking,
@@ -474,11 +551,19 @@ class LiveCamera:
         summary: Optional[Dict[str, Any]] = None
         error: Optional[BaseException] = None
         try:
+            if self.control.restart_senses or self.control.mode == "privacy":
+                return {"reason": "stopped"}
             quiet = config.quiet_hours is not None and time_in_window(config.minute_of_day(), config.quiet_hours)
-            # A discreet pet arrives as in quiet hours: slow and silent.
-            arrival = arrive(self.pet_body, args.arrival, quiet=quiet or args.discreet)
+            # A discreet or mute pet arrives as in quiet hours: slow and silent.
+            arrival = arrive(
+                self.pet_body,
+                args.arrival if self.control.mode == "companion" else "none",
+                quiet=quiet or args.discreet or self.muted,
+            )
             wait_for_speaker(body)
             print_record(self.log, "arrival", **arrival)
+            if self.control.restart_senses or self.control.mode == "privacy":
+                return {"reason": "stopped"}
             if vision.mode == "on-demand" and not args.dry_run_body and self.panorama.exists:
                 from ..mind.loop import frame_light
                 from ..pet.pictures import fresh_picture
@@ -504,6 +589,8 @@ class LiveCamera:
                     vision=vision,
                     turn_sound=None if self.voice is None else self._turn_sound,
                 )
+                if self.muted:
+                    gaze.may_follow = lambda: False
                 gaze.start()
                 self.stack.callback(gaze.close)
 
@@ -523,7 +610,19 @@ class LiveCamera:
             conversations = self._silent_replies(gaze, seek) if self.muted else self._conversations(gaze, seek)
             if mind is not None:
                 # A discreet pet never opens a conversation itself: only a voice for it does.
-                mind.attach(engine, call=None if self.muted or args.discreet else conversations.call)
+                speaks = not (self.muted or args.discreet)
+                mind.attach(
+                    engine,
+                    call=conversations.call if speaks else None,
+                    household=self.household if speaks else None,
+                )
+            self.gaze, self.conversations = gaze, conversations
+            if self.control.serve and not config.is_usb_camera:
+                self.presets = body.ptz.presets()
+            if self.control.restart_senses or self.control.mode == "privacy":
+                return {"reason": "stopped"}
+            self.frames = body.frames()
+            self.ready.set()
             conversations.start()
             started.append("conversations")
             if mind is not None:
@@ -532,13 +631,17 @@ class LiveCamera:
             summary = engine.run(duration)
         except BaseException as exc:
             error = exc
-        stopped = self._stop_threads(conversations if "conversations" in started else None, "mind" in started)
+        self.ready.clear()
+        self.control.cancel.set()
+        stopped = self._stop_threads(
+            conversations if "conversations" in started else None, "mind" in started, privacy=self.control.restart_senses
+        )
         if error is not None:
             raise error
         if stopped is not None:
             raise stopped
         assert summary is not None and conversations is not None
-        if mind is not None:
+        if mind is not None and self.control.mode != "privacy":
             # The mind may have left the head looking at the ceiling: back to where the pet arrived.
             home = arrival["start"]
             print_record(self.log, "head_home", **body.look_at(home[0], home[1], SUBTLE_SPEED))
@@ -552,14 +655,15 @@ class LiveCamera:
             mind_error=None if mind is None or mind.error is None else str(mind.error),
             sounds_kept=None if self.keeper is None else self.keeper.kept,
             audio_processing=None if self.processor is None else self.processor.stats(),
-            microphone=None if self.processor is None else body.audio().stats(),
+            microphone=None if self.processor is None or self.control.restart_senses else self.microphone.stats(),
         )
         return summary
 
     def _conversations(self, gaze: Any, seek: Callable[[], Any]) -> Any:
         """The conversations of this camera: a voice for the pet opens one, the inner mind may open one too."""
-        from ..live import ConversationLoop, conversation_context, presence_line, print_record
-        from ..memory import Audience, Learning
+        from ..live import ConversationLoop, conversation_context, presence_line
+        from ..memory import Audience
+        from ..pet.faces import settled_frames
         from ..pet.hearing import voice_style
         from ..pet.pictures import fresh_picture
         from ..talk import TalkMemory
@@ -568,19 +672,53 @@ class LiveCamera:
         watch, vision, mind_brain = self.watch, self.vision, self.mind_brain
         talk = TalkMemory.of(config)
         looked: Dict[str, Any] = {"newest": None, "presence": None}
+        # Asked from the conversation's threads and the inner mind's: one face recognition at a time.
+        recognizing = threading.Lock()
+
+        revision = self.control.enrollment_revision
 
         def presence() -> Any:
-            if self.recognizer is None:
+            nonlocal revision
+            if self.control.mode == "privacy":
                 return None
-            frames = self.keyframes.frames() if self.keyframes is not None else body.frames().recent(1.0)
-            if body.moving():
-                return None
-            newest = frames[-1][0] if frames else None
+            with recognizing:
+                if revision != self.control.enrollment_revision:
+                    from ..pet.faces import people_recognizer
+
+                    revision = self.control.enrollment_revision
+                    if self.recognizer is None and not args.no_faces:
+                        self.recognizer = people_recognizer(config)
+                    looked["newest"] = None
+                return recognize() if self.recognizer is not None else None
+
+        def recognize() -> Any:
+            recent = self.keyframes.frames() if self.keyframes is not None else body.frames().recent(1.0)
+            frames = settled_frames(recent, body.seconds_since_motion(), time.monotonic())
+            if not frames:
+                # The picture does not show yet where the head points: whoever speaks is a guest the pet did not
+                # see (None when nobody is enrolled here: nothing to tell).
+                return self.recognizer([])
+            newest = frames[-1][0]
             # Asked when a conversation opens and again at every memory tool: each new keyframe (one every 2 s)
             # is looked at, an older answer is not reused.
-            if newest is None or newest != looked["newest"]:
+            if newest != looked["newest"]:
                 looked.update(newest=newest, presence=self.recognizer([frame for _, frame in frames]))
             return looked["presence"]
+
+        def household() -> Optional[bool]:
+            # Whether everyone in view is someone of this place; None until the picture shows where the head points.
+            audience = Audience.seen(config, presence())
+            return audience.only_household if audience.looked else None
+
+        self.household = household
+        self.present_people = presence
+        if gaze is not None:
+
+            def may_follow():
+                seen = presence()
+                return bool(seen and len(seen.known) == 1 and not seen.others and not seen.unclear and seen.known[0].follow)
+
+            gaze.may_follow = may_follow
 
         def present() -> str:
             seen = presence()
@@ -591,25 +729,7 @@ class LiveCamera:
         seeded = self.probe.seeds_history
 
         def consolidate() -> None:
-            started = time.monotonic()
-            try:
-                # Each line knows whether it may be learned from (the camera and the person it was with).
-                state = talk.consolidate(mind_brain, self.language, Learning(config.place, self.hub.learns))
-            except Exception as exc:  # the lines stay pending and go into the next summary
-                print_record(self.log, "talk_memory_error", error=mask_secret(str(exc))[:300] or type(exc).__name__)
-                return
-            if state is not None:
-                topic = state["topic"]
-                print_record(
-                    self.log,
-                    "talk_memory",
-                    seconds=round(time.monotonic() - started, 2),
-                    topic=None if topic is None else topic["title"],
-                    summary_chars=len(state["summary"]),
-                    through=state["consolidated_through"],
-                    # Ids and reasons only: what was learned stays in the memory, not in the log.
-                    learned=state.get("learned"),
-                )
+            self.control.consolidate(self.log)
 
         return ConversationLoop(
             config,
@@ -637,6 +757,11 @@ class LiveCamera:
                 "seeker": None if watch is None else seek,
                 "picture": lambda: fresh_picture(body),
                 "attention": self._attention(),
+                "attention_now": self._attention,
+                "play_game": lambda game, opts: self.control.lend_game(game, {**opts, "camera": self.name}, voice=True),
+                # Privacy for the whole place reopens only from the panel or the routine: without the panel,
+                # closing the eyes stays this conversation's image sharing.
+                "close_eyes": (lambda name: self.control.hold_mode(name, "privacy")) if self.control.serve else None,
                 "name_only": args.open_on == "name",
                 # Who is in view when a conversation opens decides what its memory may tell and keep.
                 "audience": lambda: Audience.seen(config, presence()),
@@ -647,7 +772,10 @@ class LiveCamera:
                     talk=talk.context(seeded=seeded, hear=audience.may_hear),
                     places=self.panorama.places(),
                     orientation=self.panorama.orientation,
-                    heard=self.heard.entries(since=config.now() - timedelta(hours=HEARD_CONTEXT_HOURS)),
+                    # The noises it kept are the house's, and their recordings can hold its voices.
+                    heard=self.heard.entries(since=config.now() - timedelta(hours=HEARD_CONTEXT_HOURS))
+                    if audience.only_household
+                    else (),
                     present=present(),
                 ),
                 "searcher": self.searcher,
@@ -665,6 +793,9 @@ class LiveCamera:
                 "volume": self.voice_volume,
             },
             log=self.log,
+            mode=lambda: self.control.mode,
+            voice_allowed=self._voice_allowed,
+            hands=self.hands,
             gaze=gaze,
             talk=talk,
             consolidate=None if mind_brain is None else consolidate,
@@ -690,6 +821,9 @@ class LiveCamera:
             seek=None if self.watch is None or self.vision.mode == "off" else seek,
             seat=self.seat,
             notify=None if self.mind is None else self.mind.observe_event,
+            allowed=self._voice_allowed,
+            attention_now=self._attention,
+            hands=self.hands,
         )
 
     def _attention(self) -> Any:
@@ -698,6 +832,10 @@ class LiveCamera:
         from ..live import Attention
         from ..personas import active_persona, pet_name
 
+        if self.control is not None and self.control.mode == "quiet":
+            return (
+                Attention(None, pet_name(self.config, active_persona(self.config)), self.transcribe) if self.transcribe else None
+            )
         if self.args.open_on == "voice":
             return None
         name = pet_name(self.config, active_persona(self.config))
@@ -714,7 +852,7 @@ class LiveCamera:
         with self.keyframes.lent(), StillCamera(self.config, self.body) as camera:
             yield camera
 
-    def _stop_threads(self, conversations: Any, mind_started: bool) -> Optional[BaseException]:
+    def _stop_threads(self, conversations: Any, mind_started: bool, *, privacy: bool = False) -> Optional[BaseException]:
         """Stop this camera's threads and wait for each, even when another one failed; the first error."""
         steps: List[Callable[[], None]] = []
         if self.mind is not None:
@@ -722,6 +860,13 @@ class LiveCamera:
         if conversations is not None:
             steps.append(conversations.stop)
             steps.append(lambda: conversations.join(CONVERSATION_JOIN_SECONDS))
+        if privacy:
+            # Release shared capture before waiting for an already dispatched mind request.
+            steps.append(self.microphone.close)
+            if getattr(self, "frames", None) is not None:
+                steps.append(self.frames.close)
+            if self.keyframes is not None:
+                steps.append(self.keyframes.close)
         if self.mind is not None and mind_started:
             steps.append(lambda: self.mind.join(MIND_JOIN_SECONDS))
         if self.keeper is not None:
@@ -736,13 +881,12 @@ class LiveCamera:
 
 
 def cmd_live(config: Config, args: argparse.Namespace) -> int:
-    from ..hub import PlaceHub
-    from ..live import MemorySleeper, print_record
+    from ..live import MemorySleeper
     from ..mind.brain import create_mind_brain
+    from ..panel.live_control import LiveControl
     from ..pet.engine import print_jsonl
     from ..realtime import require_websockets_connect
     from ..realtime.tools import LANGUAGE_NAMES
-    from .pet import stop_on_signals
 
     if args.mute:
         given = [flag for name, flag in CONVERSATION_FLAGS if getattr(args, name) is not None]
@@ -766,6 +910,12 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
     if not args.idle_timeout > 0:
         raise ConfigError(f"The idle timeout must be greater than 0 seconds; got {args.idle_timeout:g}")
     configs = live_cameras(config, args)
+    args = argparse.Namespace(**vars(args))
+    args.mind = args.mind or configs[0].panel_mind or "off"
+    args.keep_sounds = args.keep_sounds or configs[0].keep_sounds
+    args.no_house_scan = args.no_house_scan or not configs[0].panorama
+    if not configs[0].share_images:
+        args.vision = "off"
     if args.mind == "off" and args.greet:
         raise ConfigError("--greet needs --mind: the inner mind looks for the person before the pet talks")
     if args.no_faces and args.open_on == "attention":
@@ -775,24 +925,169 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
         from ..pet.senses import require_vision
 
         require_vision()
+        if args.mind == "chatgpt" and not args.no_house_scan and not args.no_faces:
+            from ..models import model_path
+
+            # The house scan counts the faces at each stop (to look again once they left).
+            model_path("face-yunet")
         mind_brain = create_mind_brain(configs[0], args.mind, args.mind_model, args.mind_effort, args.mind_url, args.mind_fast)
+    product = getattr(args, "product", None)
+    serve = (product is not None and product.panel is not None) if args.panel is None else args.panel
+    place = configs[0].place
+    if serve and args.place is None and _place_cameras(place) > 1:
+        raise ConfigError(
+            f"The home panel switches every camera of the place {place!r}: run them together with "
+            f"{cli_name()} live --place {place}{' --panel' if args.panel else ''}, or add --no-panel"
+        )
+    control = LiveControl(configs, mind_brain, args.keep_sounds)
+    control.serve = serve
+    server = None
+    deadline = time.monotonic() + args.duration if args.duration is not None else None
+
+    def remaining():
+        return max(0, deadline - time.monotonic()) if deadline is not None else None
+
+    with ExitStack() as lifetime:
+        lifetime.callback(control.close)
+
+        def serve():
+            nonlocal server
+            if control.serve and server is None:
+                from ..panel.server import PanelServer
+
+                server_config = dataclasses.replace(
+                    configs[0],
+                    keep_sounds=args.keep_sounds,
+                    panorama=not args.no_house_scan,
+                    share_images=args.vision != "off",
+                    realtime_provider="" if args.mute else args.provider or configs[0].realtime_provider,
+                )
+                server = PanelServer(server_config, control, product=product)
+                lifetime.callback(server.close)
+                server.start()
+
+        sleeper = MemorySleeper(
+            configs[0],
+            mind_brain if any(c.learn_from_talk for c in configs) else None,
+            LANGUAGE_NAMES.get(configs[0].language, configs[0].language),
+            print_jsonl,
+        )
+        sleeper.start()
+        lifetime.callback(sleeper.join, SLEEP_JOIN_SECONDS)
+        lifetime.callback(sleeper.stop)
+        control.start()
+        resumed = False
+        while True:
+            if control.timer_error:
+                raise control.timer_error
+            if control.mode == "privacy":
+                with ExitStack() as privacy:
+                    from ..body import body_lease
+
+                    for cfg in configs:
+                        privacy.enter_context(body_lease(cfg, speaker=False))
+                    serve()
+                    for cfg in configs:
+                        if control.mode == "privacy":
+                            _cover_camera(control, cfg, args, True)
+                    while control.mode == "privacy" and remaining() != 0 and not control.timer_error:
+                        time.sleep(min(0.2, remaining() or 0.2))
+                if remaining() == 0:
+                    return 0
+                resumed = True
+            if control.timer_error:
+                raise control.timer_error
+            with control.lock:
+                control.restart_senses = False
+                if control.mode == "privacy":
+                    continue
+            active_args = argparse.Namespace(**vars(args))
+            active_args.duration = remaining()
+            if active_args.duration == 0:
+                return 0
+            if resumed:
+                active_args.arrival, active_args.greet = "none", False
+            code = _awake(configs, active_args, mind_brain, control, serve, sleeper)
+            if control.timer_error:
+                raise control.timer_error
+            if not control.restart_senses or code == 130 or remaining() == 0:
+                return code
+            resumed = True
+
+
+def _place_cameras(place: str) -> int:
+    """How many cameras the place has: its profiles, and the camera of the .env when it has a host."""
+    count = sum(1 for name, profile in load_camera_profiles().items() if camera_place(name, profile) == place)
+    return count + bool(camera_place("", {}) == place and Config.load("").host)
+
+
+def _cover_camera(control, config, args, cover):
+    """Release streaming before native privacy. Keep a mark so a later run can uncover its own lens."""
+    from importlib.util import find_spec
+
+    from ..hub import camera_name
+    from ..places import mark_vision
+    from ..ptz import create_ptz
+    from ..tapo_native import native_client
+
+    marker = paths.camera_runtime_file("panel-lens-covered", config.camera_profile)
+    name = camera_name(config)
+    if not cover:
+        if marker.exists() and not args.dry_run_body:
+            device = native_client(config, config.native_auth)
+            device.setPrivacyMode(False)
+            if device.getPrivacyMode().get("enabled") != "off":
+                raise RuntimeError(f"The lens at {name} did not reopen")
+            marker.unlink()
+        control.covered[name] = False
+        return
+    mark_vision(config.camera_profile, "off")
+    if args.dry_run_body:
+        return
+    from ..pet.engine import print_jsonl
+
+    if not marker.exists():
+        try:
+            with create_ptz(config) as head:
+                pan, _ = head.position()
+                head.look_at(pan, -1.0, 0.5)
+        except Exception as exc:
+            print_jsonl({"type": "park_unavailable", "camera": name, "error": mask_secret(str(exc))})
+    if not config.is_usb_camera and find_spec("pytapo") is not None:
+        try:
+            device = native_client(config, config.native_auth)
+            device.setPrivacyMode(True)
+            marker.touch()
+            control.covered[name] = device.getPrivacyMode().get("enabled") == "on"
+        except Exception as exc:
+            print_jsonl({"type": "camera_privacy_unavailable", "camera": name, "error": mask_secret(str(exc))})
+
+
+def _awake(configs, args, mind_brain, control, serve, sleeper):
+    from ..hub import PlaceHub
+    from ..live import print_record
+    from ..pet.engine import print_jsonl
+    from .pet import stop_on_signals
+
     hub = PlaceHub(configs[0].place, print_jsonl, tag=args.place is not None, learns=any(c.learn_from_talk for c in configs))
+    hub.consolidating = control.consolidating
     cameras = [
         LiveCamera(camera, args, hub, mind_brain, [other.room for other in configs if other is not camera]) for camera in configs
     ]
-    # One night of the place's memory for all its cameras. Tidying sends what the pet learned to the brain:
-    # not where learning is switched off at every camera.
-    sleeper = MemorySleeper(
-        configs[0],
-        mind_brain if hub.learns else None,
-        LANGUAGE_NAMES.get(configs[0].language, configs[0].language),
-        hub.log_for(None),
-    )
     errors: List[BaseException] = []
     summary: Optional[Dict[str, Any]] = None
     with ExitStack() as stack:
         for camera in cameras:
+            if control.senses_closed:
+                return 0
+            camera.control = control
             camera.open(stack)
+        with control.lock:
+            if control.senses_closed:
+                return 0
+            control.attach(cameras)
+        stack.callback(control.detach)
+        serve()
         main, others = cameras[0], cameras[1:]
 
         def stop_all() -> None:
@@ -813,7 +1108,6 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
             threading.Thread(target=run_other, args=(camera, done), name=f"tapo-live-{camera.name}")
             for camera, done in zip(others, finished)
         ]
-        sleeper.start()
         try:
             for thread in threads:
                 thread.start()
@@ -828,8 +1122,6 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
             for done, thread in zip(finished, threads):
                 if thread.ident is not None:
                     _wait_ignoring_ctrl_c(done)
-            sleeper.stop()
-            sleeper.join(SLEEP_JOIN_SECONDS)
             print_record(hub.log_for(None), "place_summary", place=hub.place, cameras=len(cameras), memory_nights=sleeper.nights)
         if errors:
             raise errors[0]
@@ -839,6 +1131,7 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
 
 def register(sub: Any) -> None:
     live_p = command(sub, "live", LIVE_HELP, cmd_live)
+    live_p.add_argument("--panel", action=argparse.BooleanOptionalAction, default=None, help="Serve the local home panel.")
     live_p.add_argument(
         "--place",
         default=None,
@@ -922,7 +1215,7 @@ def register(sub: Any) -> None:
         action="store_true",
         help=f"Keep a short recording of every loud noise (a few seconds before and after; never during a "
         f"conversation) in the bridge home house/sounds/ for {KEEP_DAYS} days, so the pet can play them when asked "
-        "('did anything happen tonight?'). See: opticnerve heard list.",
+        f"('did anything happen tonight?'). See: {cli_name()} heard list.",
     )
     live_p.add_argument("--seed", type=int, default=None, help="Seed for the pet's behavior choices.")
     live_p.add_argument("--duration", type=float, default=None, help="Stop after this many seconds (default: run until Ctrl-C).")
@@ -951,8 +1244,8 @@ def register(sub: Any) -> None:
     live_p.add_argument(
         "--mind",
         choices=["off", *MIND_BRAINS],
-        default="off",
-        help="Inner mind: off (default), chatgpt (your ChatGPT plan; sign in with 'chatgpt login'), ollama "
+        default=None,
+        help="Defaults to OPTICNERVE_MIND, then off. Choose off, chatgpt (your ChatGPT plan; sign in with 'chatgpt login'), ollama "
         "(OPTICNERVE_OLLAMA_URL) or openai (any OpenAI-compatible server: --mind-url and --mind-model; OPTICNERVE_MIND_API_KEY "
         "if it needs a key).",
     )

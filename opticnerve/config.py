@@ -16,6 +16,7 @@ from dotenv import load_dotenv
 
 from . import paths, secret_store
 from .errors import ConfigError
+from .launcher import cli_name
 from .local_whisper import WhisperProfile
 from .proc import now_stamp
 from .secret_store import CAMERA_PASSWORD, profile_secret_name, read_secret_file
@@ -190,6 +191,10 @@ def env_bool(name: str, default: bool = False) -> bool:
     raw = os.getenv(name)
     if raw is None:
         return default
+    return boolean_value(raw, name)
+
+
+def boolean_value(raw: str, name: str) -> bool:
     value = raw.strip().lower()
     if value in TRUE_VALUES:
         return True
@@ -338,7 +343,10 @@ def parse_instant(text: Any, where: Any) -> datetime:
 
 def parse_quiet_hours(name: str) -> Optional[tuple[int, int]]:
     """Parse "HH:MM-HH:MM" into (start_minute, end_minute) of the day; may wrap past midnight."""
-    raw = os.getenv(name, "").strip()
+    return quiet_hours_value(os.getenv(name, "").strip(), name)
+
+
+def quiet_hours_value(raw: str, name: str) -> Optional[tuple[int, int]]:
     if not raw:
         return None
     match = QUIET_HOURS_RE.fullmatch(raw)
@@ -462,6 +470,12 @@ class Config:
     suggestion_model: str = ""
     # Explicit language choices, with product defaults filled in by its launcher.
     elevenlabs_voice_ids: Dict[str, str] = field(default_factory=dict)
+    panorama: bool = True
+    keep_sounds: bool = False
+    share_images: bool = True
+    # The configured inner mind used when live starts without an explicit choice.
+    panel_mind: Optional[str] = None
+    telegram_bot_token: str = field(default="", repr=False)
 
     @property
     def is_usb_camera(self) -> bool:
@@ -469,6 +483,8 @@ class Config:
 
     @classmethod
     def load(cls, profile_name: Optional[str] = None) -> "Config":
+        from .mind.brain import MIND_BRAINS
+
         load_dotenv(paths.env_file())
         secret = secret_store.reader()
         selected_profile, profile = selected_camera_profile(profile_name)
@@ -544,6 +560,7 @@ class Config:
             gemini_api_key=secret("GEMINI_API_KEY").strip(),
             xai_api_key=secret("XAI_API_KEY").strip(),
             realtime_provider=env_choice("OPTICNERVE_REALTIME_PROVIDER", "gemini", REALTIME_PROVIDERS),
+            panel_mind=env_choice("OPTICNERVE_MIND", "", ("", *MIND_BRAINS)) or None,
             realtime_model=os.getenv("OPTICNERVE_REALTIME_MODEL", "").strip(),
             realtime_voice=os.getenv("OPTICNERVE_REALTIME_VOICE", "").strip(),
             realtime_thinking=os.getenv("OPTICNERVE_REALTIME_THINKING", "").strip().lower(),
@@ -581,6 +598,10 @@ class Config:
             aurvek_device_token_file=os.getenv("AURVEK_DEVICE_TOKEN_FILE", "").strip(),
             aurvek_timeout=env_float("AURVEK_TIMEOUT", "120"),
             mind_api_key=secret("OPTICNERVE_MIND_API_KEY").strip(),
+            telegram_bot_token=secret("TELEGRAM_BOT_TOKEN").strip(),
+            panorama=env_bool("OPTICNERVE_PANORAMA", True),
+            keep_sounds=env_bool("OPTICNERVE_KEEP_SOUNDS"),
+            share_images=env_bool("OPTICNERVE_SHARE_IMAGES", True),
             suggestion_provider=env_choice("OPTICNERVE_SUGGESTION_PROVIDER", "off", SUGGESTION_PROVIDERS),
             suggestion_model=os.getenv("OPTICNERVE_SUGGESTION_MODEL", "").strip(),
         )
@@ -613,7 +634,7 @@ class Config:
             missing.append("OPTICNERVE_CAMERA_PASSWORD")
         if missing:
             raise ConfigError(
-                "Missing required camera config: " + ", ".join(missing) + f". Run 'opticnerve setup' or edit {paths.env_file()}"
+                "Missing required camera config: " + ", ".join(missing) + f". Run '{cli_name()} setup' or edit {paths.env_file()}"
             )
 
     def require_elevenlabs_key(self) -> None:
@@ -731,6 +752,7 @@ class Config:
             self.picovoice_access_key,
             self.aurvek_device_token,
             self.mind_api_key,
+            self.telegram_bot_token,
         ]
         found = {variant for value in values if len(value) >= MIN_SECRET_LENGTH for variant in (value, quote(value, safe=""))}
         return sorted(found, key=len, reverse=True)

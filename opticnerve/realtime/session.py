@@ -43,7 +43,7 @@ from contextlib import nullcontext
 from functools import partial
 from typing import Any, Awaitable, Callable, ContextManager, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
-from .. import memory, pin, pinpad
+from .. import memory, paths, pin, pinpad
 from ..companion.recording_voice import RecordingPhrase, RecordingState, stable_recording
 from ..config import Config
 from ..errors import ConfigError
@@ -121,6 +121,8 @@ CALLED_CUE = (
     "if they only said your name (yes? / tell me!), or answer their question if they asked one."
 )
 # A tool that fails again soon after failing is answered later each time (retry_delay): 1, 2, 4, 8 s.
+# Right after a head turn the picture shows nobody yet: the opening waits this long at most for a real look.
+OPENING_LOOK_SECONDS = 8.0
 RETRY_FIRST_SECONDS = 1.0
 RETRY_MAX_SECONDS = 8.0
 # Failures of one tool further apart than this start the count again.
@@ -391,6 +393,9 @@ class RealtimeSession:
         picture: Optional[Picture] = None,
         attention: Optional[Any] = None,
         name_only: bool = False,
+        attention_now: Optional[Callable[[], Any]] = None,
+        play_game: Optional[Callable[..., Any]] = None,
+        close_eyes: Optional[Callable[[str], None]] = None,
         context: Optional[Callable[[Audience], str]] = None,
         audience: Optional[Callable[[], Audience]] = None,
         on_tool: Optional[Callable[[str, Dict[str, Any]], None]] = None,
@@ -517,6 +522,9 @@ class RealtimeSession:
         self._input_gate = input_gate
         self._attention = attention
         self.name_only = name_only
+        self._attention_now = attention_now
+        self._play_game = play_game
+        self._close_eyes = close_eyes
         self._context = context
         self._audience = audience
         self._history = history
@@ -526,9 +534,11 @@ class RealtimeSession:
         self.handed_to = ""
         # The voice that opened the conversation (asked again for the pet's name: called_by_name()).
         self._opening_audio: List[bytes] = []
-        # Who the conversation is with when the gate opens, and its id (the minute it opened and a few random
-        # letters: two conversations of one camera can open within a minute).
+        # Who the conversation is with: when the gate opens, then whenever a tool or its end asks again
+        # (current_audience()); ``audiences``: each one it was with, in order. And its id (the minute it opened
+        # and a few random letters: two conversations of one camera can open within a minute).
         self.audience = Audience(config.place, config.camera_profile)
+        self.audiences: List[Audience] = []
         self.conversation_id = ""
         # Facts kept on purpose in this conversation: (fact id, lines in the transcript when it was asked,
         # whether the request was still being transcribed), so they are tied to the line that asked; and
@@ -609,13 +619,22 @@ class RealtimeSession:
         self._echo_window = echo.latency_seconds + ECHO_WINDOW_MARGIN_SECONDS if echo else DEFAULT_ECHO_WINDOW_SECONDS
         self._motion_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapo-realtime-motion")
         self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapo-realtime-io")
+        # Proactive observations wait for a still picture (up to 20 s): never in the way of the tools.
+        self._observe_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapo-realtime-observe")
+        # Who is in view as someone speaks: looked at at once, never behind a slow tool (a web search).
+        self._audience_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapo-realtime-audience")
         self._chunks: "asyncio.Queue[MicItem]" = asyncio.Queue()
         self._muted: Deque[bytes] = deque()
         self._muted_ms = 0.0
         self._ended = asyncio.Event()
         self._open_requested = asyncio.Event()
         self._opening: Optional[str] = None
+        self._opening_household = ""
         self.waiting = False
+        # A voice being judged at the gate (is it for the pet, and for this camera?) and the pet's own opening
+        # (open_now, from another thread) exclude each other: the model never gets both.
+        self._gate_lock = threading.Lock()
+        self._deciding = False
         self._end_reason = ""
         self._failure: Optional[BaseException] = None
         self._ending_since: Optional[float] = None
@@ -637,6 +656,9 @@ class RealtimeSession:
         self._runner.take_picture_slot = self._take_picture_slot
         self._tool_specs: Dict[str, Any] = {}
         self._transcripts: Dict[str, str] = {"user": "", "assistant": ""}
+        # Held while words being transcribed become a line, so said() (another camera's thread) never reads
+        # them twice, as words and as that line.
+        self._lines_lock = threading.Lock()
         self._speech_turn = 0
         self._speech_update = asyncio.Event()
         self._image_lock = asyncio.Lock()
@@ -666,6 +688,18 @@ class RealtimeSession:
         self._stop_requested = True
         self._call_soon(self._finish, "stopped")
 
+    def announce_game(self, game: str) -> None:
+        """Let an open conversation announce a panel game and drain its voice before handing over."""
+
+        def announce():
+            if self._provider_connected:
+                self._tell_now(f"[Someone started {game} on the home panel. Tell them the game is starting now.]")
+                self._ending_since = self._clock()
+            else:
+                self.request_stop()
+
+        self._call_soon(announce)
+
     def hand_off(self, to: str) -> None:
         """The conversation moved to the camera of the room ``to`` (from any thread): it ends here at once,
         without a goodbye, and the pet's voice here stops."""
@@ -681,9 +715,10 @@ class RealtimeSession:
         words still being transcribed; without the lines kept nowhere (unsaid_lines, as the conversation memory
         leaves them out, live.ConversationLoop._remember)."""
         now = self.config.now().isoformat(timespec="minutes")
-        pending = [(now, role, " ".join(self._transcripts.get(role, "").split())) for role in ROLES]
-        # Words still being transcribed when a tool ran are the next line: its asking line, when it asked.
-        lines = list(self.transcript) + [line for line in pending if line[2]]
+        with self._lines_lock:
+            pending = [(now, role, " ".join(self._transcripts.get(role, "").split())) for role in ROLES]
+            # Words still being transcribed when a tool ran are the next line: its asking line, when it asked.
+            lines = list(self.transcript) + [line for line in pending if line[2]]
         dropped = unsaid_lines(lines, list(self.kept), list(self.forgotten), list(self.pin_asks), list(self.pins_tried))
         return [line for index, line in enumerate(lines) if index not in dropped]
 
@@ -708,14 +743,16 @@ class RealtimeSession:
             if not loop.is_closed():
                 raise
 
-    def open_now(self, cue: str) -> bool:
+    def open_now(self, cue: str, household: str = "") -> bool:
         """Open the voice gate from any thread without a voice: once connected the model gets ``cue``
-        as a written turn and speaks first. False when the session is not waiting at the gate."""
+        as a written turn and speaks first, with ``household`` after it only when everyone the conversation
+        opens with is someone of this place (the night). False when the session is not waiting at the gate."""
         loop = self._loop
-        if loop is None or not self.waiting or self._opening is not None or self._stop_requested:
-            return False
-        self._opening = cue
-        loop.call_soon_threadsafe(self._open_requested.set)
+        with self._gate_lock:
+            if loop is None or not self.waiting or self._deciding or self._opening is not None or self._stop_requested:
+                return False
+            self._opening, self._opening_household = cue, household
+        self._call_soon(self._open_requested.set)
         return True
 
     async def run(self) -> Dict[str, Any]:
@@ -779,6 +816,8 @@ class RealtimeSession:
             pump.stop()
             self._motion_executor.shutdown(wait=False, cancel_futures=True)
             self._io_executor.shutdown(wait=False, cancel_futures=True)
+            self._observe_executor.shutdown(wait=False, cancel_futures=True)
+            self._audience_executor.shutdown(wait=False, cancel_futures=True)
             try:
                 if stop_selection:
                     await asyncio.to_thread(self.companion.camera.stop)
@@ -819,6 +858,8 @@ class RealtimeSession:
             else:
                 house, history = await asyncio.to_thread(self._opening_context)
                 self._prior_history = history
+                if self._ended.is_set():
+                    return  # stopped while it waited to see who is there: nothing connects
             connecting = asyncio.create_task(self.provider.connect(instructions + "\n\n" + house, tools, history))
             await asyncio.gather(asyncio.shield(prepared), connecting)
         finally:
@@ -858,7 +899,9 @@ class RealtimeSession:
                 self._drop_waiting_audio()
             # It sees whom it greets before its first words.
             await self._first_look()
-            await self.provider.send_text(self._opening)
+            # Who it opens with now, not who was there when the mind asked: someone may have come or gone.
+            household = self._opening_household if self.audience.only_household else ""
+            await self.provider.send_text(self._opening + household)
         elif self.gate == "voice" and self.vision.mode == "on-demand" and not continuing and not self._recording_active():
             # Someone spoke: a first picture of who it is, while the model already listens. Called by
             # name without a face in view, it first turns to find them.
@@ -995,10 +1038,18 @@ class RealtimeSession:
                 revision = self.vision.revision
                 view_revision = self.companion.observation_revision() if self.companion is not None else 0
                 if view_revision is not None:
-                    image = await asyncio.get_running_loop().run_in_executor(self._io_executor, self._runner.camera_picture)
+                    try:
+                        image = await asyncio.get_running_loop().run_in_executor(
+                            self._observe_executor, self._runner.camera_picture
+                        )
+                    except TimeoutError as exc:
+                        # People walking past or a turning head: no still picture this time, the next one tries again.
+                        self._log(f"[realtime] observation skipped: {exc}")
+                        image = None
                     async with self._image_lock:
                         if (
-                            self._observation_ready()
+                            image is not None
+                            and self._observation_ready()
                             and self.vision.allows(revision)
                             and (self.companion is None or self.companion.observation_revision() == view_revision)
                         ):
@@ -1025,6 +1076,9 @@ class RealtimeSession:
             keypad=self._pin_pad_factory is not None,
             volume=self._volume is not None,
             skip_turn=self.provider.silent_turns,
+            # A pet in a house keeps a diary of it (the inner mind and house scans write it).
+            diary=self.companion is None,
+            games=self._play_game is not None,
         )
         if self.companion is not None:
             tools = self.companion.catalog(tools)
@@ -1057,6 +1111,11 @@ class RealtimeSession:
         if self.config.product_instructions:
             instructions += "\n\n" + self.config.product_instructions
         # The person's own preferences come after the product's, which they may color but not change.
+        if self._play_game is not None:
+            instructions += "\n\n" + (paths.data_file("games") / f"voice.{self.config.language}.md").read_text(encoding="utf-8")
+        # An audio-only voice has no vision_settings to close the eyes with.
+        if self._close_eyes is not None and "vision_settings" in self._tool_specs:
+            instructions += "\n\n" + (paths.data_file("panel") / f"eyes.{self.config.language}.md").read_text(encoding="utf-8")
         if self.companion is not None and self.companion.preferences is not None and self.companion.preferences.custom:
             instructions += "\n\n" + self.companion.preferences.custom_block()
         # After every text that may be written in another language, so that the chosen language holds.
@@ -1115,11 +1174,24 @@ class RealtimeSession:
         self._tool_tasks.add(task)
         task.add_done_callback(self._tool_done)
 
+    def current_audience(self) -> Audience:
+        """Who the conversation is with now: asked again at every line someone says, every memory tool and when
+        it ends, since someone may come or go (or the person who called is found after it opened)."""
+        audience = self.audience if self._audience is None else self._audience()
+        self.audience = audience
+        if not self.audiences or self.audiences[-1] != audience:
+            self.audiences.append(audience)
+        return audience
+
     def _opening_context(self) -> Tuple[str, List[Tuple[str, str]]]:
-        if self._audience is not None:
-            self.audience = self._audience()
+        self.audiences = []
+        # Who it opens with decides its history and the owner's tools for the whole conversation: not a guest
+        # only because the head just turned (the pet acknowledged its name already).
+        deadline = time.monotonic() + OPENING_LOOK_SECONDS
+        while not self.current_audience().looked and time.monotonic() < deadline and not self._ended.is_set():
+            time.sleep(0.5)
         self.conversation_id = f"{self.config.now().isoformat(timespec='minutes')}~{uuid.uuid4().hex[:6]}"
-        self._runner.meet(self._audience or (lambda: self.audience), self.conversation_id, self.audience)
+        self._runner.meet(self.current_audience, self.conversation_id, self.audience)
         house = self._house_context()
         carried = "" if self._carry_on is None else self._carry_on(self)
         self._carried_context = carried
@@ -1127,10 +1199,16 @@ class RealtimeSession:
         return "\n\n".join(part for part in (house, carried) if part), history
 
     def _house_context(self) -> str:
+        from ..mind.camera_model import model_named
         from ..mind.house import HouseDiary, HouseMap, house_prompt
 
         camera = self.config.camera_profile
-        parts = [] if self.companion is not None else [house_prompt(self.body.position(), HouseMap(camera), HouseDiary(camera))]
+        parts = []
+        if self.companion is None:
+            model = model_named(self.config.camera_model)
+            # The diary is the house's: for its people only (the house_diary tool asks the same).
+            diary = HouseDiary(camera) if self.audience.only_household else None
+            parts.append(house_prompt(self.body.position(), model, HouseMap(camera), diary))
         block = memory.memory_block(self.audience)
         if block:
             parts.append(block)
@@ -1170,7 +1248,8 @@ class RealtimeSession:
         gate = VoiceGate(self.mic.sample_rate, noise_rms=self._vad.noise, speech_activity=activity)
         stopped = asyncio.create_task(self._ended.wait())
         opened = asyncio.create_task(self._open_requested.wait())
-        self.waiting = True
+        with self._gate_lock:
+            self.waiting = True
         recording_phrase = None
         generation = None
         try:
@@ -1211,20 +1290,35 @@ class RealtimeSession:
                         return [chunk]
                 trusted = self._input_gate is None or self._input_gate() is None
                 if gate.feed(chunk, rms, trusted):
-                    self._vad.noise = gate.sense.floor
-                    if self._attention is None:
-                        heard: Optional[List[bytes]] = gate.preroll()
-                    else:
-                        heard = await self._addressed(gate.preroll(), stopped, opened)
-                        if heard is not None and self._input_gate is not None and self._input_gate() is not None:
-                            heard = None
-                    if self._recording is not None and generation != self._recording.changed_at:
-                        continue
-                    if heard is not None and await self._answers(heard):
+                    with self._gate_lock:
+                        if self._opening is not None:
+                            return []  # the pet opened the conversation itself a moment ago: its cue comes first
+                        self._deciding = True
+                    answered = False
+                    try:
+                        self._vad.noise = gate.sense.floor
+                        if self._attention_now:
+                            self._attention = self._attention_now()
+                        if self._attention is None:
+                            heard: Optional[List[bytes]] = gate.preroll()
+                        else:
+                            heard = await self._addressed(gate.preroll(), stopped, opened)
+                            if heard is not None and self._input_gate is not None and self._input_gate() is not None:
+                                heard = None
+                        if self._recording is not None and generation != self._recording.changed_at:
+                            continue
+                        answered = heard is not None and await self._answers(heard)
+                    finally:
+                        with self._gate_lock:
+                            self._deciding = False
+                            if answered:
+                                self.waiting = False
+                    if answered:
                         return heard
                     gate.reset()
         finally:
-            self.waiting = False
+            with self._gate_lock:
+                self.waiting = False
             stopped.cancel()
             opened.cancel()
 
@@ -1525,9 +1619,12 @@ class RealtimeSession:
             self._on_audio(event)
         elif event.kind == "transcript":
             # Input and output transcription can arrive interleaved for the same turn.
+            starts = event.role == "user" and not self._transcripts.get("user", "").strip()
             self._transcripts[event.role] = self._transcripts.get(event.role, "") + event.text
             self._last_activity = self._clock()
             if event.role == "user":
+                if starts:
+                    self._sample_audience()  # who is in view as they speak, not only when the answer ends
                 if self._fresh_voice_heard:
                     self._fresh_voice_required = False
                 self._speech_update.set()
@@ -1602,12 +1699,30 @@ class RealtimeSession:
         self._speech_turn += 1
         self._speech_update.set()
         for role in ("user", "assistant"):
-            text = " ".join(self._transcripts[role].split())
-            self._transcripts[role] = ""
+            with self._lines_lock:
+                text = " ".join(self._transcripts[role].split())
+                self._transcripts[role] = ""
+                if text:
+                    shown = self._shown(len(self.transcript), role, text)
+                    self.transcript.append((self.config.now().isoformat(timespec="minutes"), role, text))
             if text:
-                shown = self._shown(len(self.transcript), role, text)
-                self.transcript.append((self.config.now().isoformat(timespec="minutes"), role, text))
                 self._log(f"{'you' if role == 'user' else self.pet_name}: {shown}")
+                if role == "user":
+                    self._sample_audience()
+
+    def _sample_audience(self) -> None:
+        """Who is in view as someone speaks (current_audience), off the event loop: recognizing faces takes a
+        moment. A failure is logged; the next memory tool or the end of the conversation raises it again. Lines
+        that arrive while it closes are looked at by whoever keeps the conversation (live: _remember)."""
+        if self._audience is None or self._ended.is_set():
+            return
+        future = asyncio.get_running_loop().run_in_executor(self._audience_executor, self.current_audience)
+
+        def done(finished: "asyncio.Future[Audience]") -> None:
+            if not finished.cancelled() and finished.exception() is not None:
+                self._log(f"[realtime] could not tell who is in view: {finished.exception()}")
+
+        future.add_done_callback(done)
 
     def _shown(self, index: int, role: str, text: str) -> str:
         """Line ``index`` as the log shows it. With a PIN set, the owner's answer to a request for it is not shown,
@@ -1728,6 +1843,19 @@ class RealtimeSession:
                 outcome = ToolOutcome({"ok": False, "error": sensitive})
             elif event.name == "vision_settings":
                 outcome = await self._vision_settings(event)
+            elif event.name == "play_game" and self._play_game is not None:
+                from ..panel.control import PanelError
+
+                args = dict(event.args or {})
+                game = args.pop("game", None)
+                try:
+                    if args.keys() - {"rounds", "kids"}:
+                        raise PanelError("invalid", "Voice games take only rounds and kids mode.")
+                    self._play_game(game, args)
+                except PanelError as exc:
+                    outcome = ToolOutcome({"ok": False, "error": exc.code})
+                else:
+                    outcome = ToolOutcome({"ok": True, "ending": True}, end=True)
             elif event.name == "skip_turn":
                 outcome = self._skip_turn(event)
             elif event.name == HISTORY_TOOL.name:
@@ -2008,11 +2136,21 @@ class RealtimeSession:
                 purpose="conversation",
                 room=self.config.room,
             )
+            self._pin_pad = pad  # the end of the conversation closes it, even while it opens
+
+            def open_pad() -> None:
+                if self._pin_pad is not pad:  # the conversation ended (or the PIN was said) before it was its turn
+                    return
+                pad.open()
+                if self._pin_pad is not pad:  # the conversation ended before its window was there to close
+                    pad.close()
+
             try:
-                await asyncio.get_running_loop().run_in_executor(self._io_executor, pad.open)
+                await asyncio.get_running_loop().run_in_executor(self._io_executor, open_pad)
             except (OSError, RuntimeError) as exc:
+                if self._pin_pad is pad:
+                    self._pin_pad = None
                 return ToolOutcome({"ok": False, "error": f"The keypad did not open: {exc}"})
-            self._pin_pad = pad
         self._log("[realtime] PIN keypad open on the computer")
         return outcome
 
@@ -2101,6 +2239,13 @@ class RealtimeSession:
             return ToolOutcome({"ok": True, "vision": self.vision.mode})
         if action not in ("enable", "disable"):
             return ToolOutcome({"ok": False, "vision": self.vision.mode, "error": "action must be status, enable or disable"})
+        if action == "disable" and self._close_eyes is not None:
+            person = self.audience.speaker
+            self._close_eyes(person.name if person else "Voice")
+        if action == "enable" and self._stop_requested:
+            return ToolOutcome({"ok": False, "error": "The conversation has ended."})
+        if action == "enable" and not self.config.share_images:
+            return ToolOutcome({"ok": False, "vision": self.vision.mode, "error": "The owner turned image sharing off."})
         async with self._image_lock:
             self.vision.set_enabled(action == "enable")
             if action == "disable":

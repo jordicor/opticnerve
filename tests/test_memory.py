@@ -3,6 +3,7 @@ import copy
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -331,7 +332,7 @@ class LearningTests(unittest.TestCase):
         self.assertEqual(memory.forget(Audience.owner(CONFIG), kept.id)["lines_purged"], 1)
         self.assertNotIn("riego", json.dumps(self.talk.snapshot()["turns"]))
 
-    def test_another_camera_folding_first_wins_and_deleting_a_person_unties_their_lines(self):
+    def test_another_camera_folding_first_wins_and_deleting_a_person_erases_their_lines(self):
         class Racing(Brain):
             def think(inner, instructions, prompt, images=()):
                 TalkMemory(here_now, "home").consolidate(Brain(), "Spanish")
@@ -344,7 +345,12 @@ class LearningTests(unittest.TestCase):
 
         with redirect_stdout(io.StringIO()):
             cmd_people_delete(argparse.Namespace(name="Carmen", yes=True))
-        self.assertEqual({turn["speaker"] for turn in self.talk.snapshot()["turns"]}, {None, "jordi"})
+        turns = self.talk.snapshot()["turns"]
+        self.assertEqual({turn["speaker"] for turn in turns}, {None, "jordi"})
+        # Carmen's line was hers and the owner's: untied it would reach everyone of the place, so it goes.
+        self.assertNotIn("riego los lunes", [turn["text"] for turn in turns])
+        self.assertIn("soy un visitante", [turn["text"] for turn in turns])
+        self.assertEqual(self.talk.snapshot()["state"]["summary"], "", "the summary that held her line went too")
         self.assertIsNone(memory.get_fact(PLACE, "home", 1).source_id)
         self.assertIn("someone no longer enrolled", memory.memory_block(Audience("home", "")))
 
@@ -399,6 +405,22 @@ class WhatStaysWithWhomTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "not a fact you may talk about here"):
             memory.forget(Audience("home", "", (self.carmen,)), "carmen-1")
         self.assertIn("Ruiz", json.dumps([fact.as_dict() for fact in memory.active_facts("carmen", "home", everywhere=True)[0]]))
+
+    def test_the_same_words_in_another_place_are_that_place_s_own_fact(self):
+        first = keep(PET, "Carmen lo llama Pelusa.", place="shield", source=("carmen", "member"))
+        again = keep(PET, "Carmen lo llama Pelusa.", place="home", source=("carmen", "member"))
+        self.assertNotEqual(first.id, again.id, "a fact said in Mollet neither blocks nor reveals itself at home")
+        with self.assertRaisesRegex(memory.Refused, "Already remembered as " + again.id):
+            keep(PET, "Carmen lo llama Pelusa.", place="home", source=("carmen", "member"))
+        owners = keep(PET, "Carmen lo llama Pelusa.", place="home", source=("jordi", "owner"))
+        self.assertNotIn(owners.id, (first.id, again.id), "what the owner teaches goes everywhere: its own fact")
+        # What the owner's pet learned at home is not a member's to make theirs elsewhere.
+        learned = keep(PET, "Le gusta el jazz.", place="home", source=("jordi", "owner"), explicit=False)
+        with self.assertRaisesRegex(memory.Refused, "Already remembered as " + learned.id):
+            keep(PET, "Le gusta el jazz.", place="shield", source=("carmen", "member"))
+        self.assertFalse([fact for fact in memory.active_facts(PET, "home")[0] if fact.id == learned.id][0].explicit)
+        kept = keep(PET, "Le gusta el jazz.", place="shield", source=("jordi", "owner"))
+        self.assertEqual((kept.id, kept.explicit), (learned.id, True), "the owner keeps on purpose what they taught, anywhere")
 
     def test_who_told_the_pet_is_named_only_to_whom_may_hear_them(self):
         keep(PET, "Le gusta el sol.", source=("jordi", "owner"))
@@ -660,6 +682,8 @@ class SleepTests(unittest.TestCase):
         self.assertFalse(memory.claim_night("home", "2026-11-21"), "another camera of the place does not sleep again")
         self.assertTrue(memory.claim_night("home", "2026-11-21", "capped_on"), "a camera without a brain only caps")
         self.assertTrue(memory.claim_night("home", "2026-11-22"))
+        memory.release_night("home", "2026-11-22")
+        self.assertTrue(memory.claim_night("home", "2026-11-22"), "a night whose sleep failed is tried again")
 
     def test_live_looks_at_once_and_when_the_window_begins_and_logs_no_text(self):
         from opticnerve.live import MemorySleeper
@@ -688,6 +712,21 @@ class SleepTests(unittest.TestCase):
         self.assertNotIn(
             "té", json.dumps(records[-1], ensure_ascii=False), "a provider's error never brings the prompt to the log"
         )
+
+    def test_a_night_whose_release_failed_is_released_at_the_next_look(self):
+        from opticnerve.live import MemorySleeper
+
+        config = SimpleNamespace(
+            place="home", quiet_hours=(23 * 60, 8 * 60), now=lambda: datetime(2026, 11, 23, 2, 0, tzinfo=timezone.utc)
+        )
+        sleeper = MemorySleeper(config, SleepBrain(), "Spanish", [].append)
+        locked = sqlite3.OperationalError("database is locked")
+        with patch("opticnerve.memory.sleep", side_effect=locked), patch("opticnerve.memory.release_night", side_effect=locked):
+            with self.assertRaises(sqlite3.OperationalError):
+                sleeper.check()
+        self.assertFalse(memory.claim_night("home", "2026-11-22"), "still claimed: the release could not write")
+        sleeper.check()
+        self.assertEqual(sleeper.nights, 1, "released first, then slept on the same night")
 
 
 class MemoryCommandTests(unittest.TestCase):
@@ -745,6 +784,7 @@ class ConverseMemoryTests(unittest.TestCase):
             speech="babble",
             place="home",
             camera_profile="",
+            product_instructions="",
         )
         self.enterContext(patch.object(brain, "load_gestures", return_value={}))
         self.enterContext(patch.object(brain, "load_phrases", return_value={"didnt-understand": "Huh?"}))

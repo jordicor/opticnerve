@@ -15,6 +15,7 @@ from typing import Any, Dict, Optional
 
 from ..errors import ConfigError
 from ..gestures import resolve_gesture_steps
+from ..launcher import cli_name
 from ..ptz import direction_vector
 from .engine import BackgroundCall, GameController, GameOptions, draw_round_timing
 
@@ -121,7 +122,7 @@ class PresetTurn(HeadTurn):
             names = ", ".join(sorted(item["name"] or item["token"] for item in saved)) or "(none)"
             raise ConfigError(
                 f"PTZ preset not found: {', '.join(missing)}. Saved presets: {names}. "
-                "Save one view facing a wall and one facing the players (Tapo app), then check: opticnerve preset-list"
+                f"Save one view facing a wall and one facing the players (Tapo app), then check: {cli_name()} preset-list"
             )
         return {"mode": self.mode, "preset": self.players, "token": body.ptz.goto_preset(self.players), "moved": True}
 

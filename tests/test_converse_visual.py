@@ -53,6 +53,7 @@ class ConverseVisualTests(unittest.TestCase):
             speech="babble",
             place="home",
             camera_profile="",
+            product_instructions="",
         )
 
     def opts(self, **overrides):

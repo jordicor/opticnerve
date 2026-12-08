@@ -26,15 +26,17 @@ Read `README.md` for the human-facing overview. This file is the short, exact ve
    also turns the head on its own, sends one camera frame every few minutes to the
    chosen brain and may open a conversation itself (`--greet` does it on start). A voice
    opens a conversation only when someone faces the camera or says the pet's name
-   (`--open-on voice`: any voice), and the head then follows that face.
+   (`--open-on voice`: any voice), and the head then follows that face. With the home panel
+   on (`live --panel`, the default of a product that has one), paired devices on the local
+   network can also turn the head, switch modes and start games.
    Use `--dry-run` where available, and tell the people in the room before you
    listen (`listen`, `hear`, `listen-daemon`) or look.
 3. **Read-only and safe to run any time:** `--help`, `doctor` (without `--live`),
    `gesture-list`, `persona-list`, `emotion-list`, `sound-list`, `phrase-list`,
-   `behavior-list`, `game list`, `camera-list`, `source-list`, `mic-list`, `memory show`, `memory search`, `house show`, `talk show`, `heard list`, `people list`, `models list`, `transcript`,
+   `behavior-list`, `game list`, `camera-list`, `source-list`, `mic-list`, `panel devices`, `memory show`, `memory search`, `house show`, `talk show`, `heard list`, `people list`, `models list`, `transcript`,
    `go2rtc status`, `mcp-config`, `secrets show`, `pin status`, `audio-processing` (without a mode).
-4. **Local network only.** Never expose RTSP, ONVIF, go2rtc, the STT server or Ollama
-   to the internet, and never set `OPTICNERVE_GO2RTC_LAN=true` unless the user asks.
+4. **Local network only.** Never expose RTSP, ONVIF, go2rtc, the STT server, Ollama or the
+   home panel to the internet, and never set `OPTICNERVE_GO2RTC_LAN=true` unless the user asks.
 5. **Guardian of the house, friend of its people, with their consent.** As a guardian the
    pet keeps the house (the light, the dawn, a loud noise, a lamp left on) and tells the
    people of the place from strangers; as a pet it keeps its people company and learns about
@@ -49,7 +51,8 @@ Read `README.md` for the human-facing overview. This file is the short, exact ve
    said or seen in one place stays there: through its bodies, only the recognized owner
    reaches another place (and, with a PIN set by `pin set`, only after saying it in that conversation;
    never ask the user to tell you the PIN: they type it into `pin set` themselves). Nothing leaves the computer except what the brain, voice or hearing
-   provider the owner chose needs for its work, and images of people are kept only where the
+   provider the owner chose needs for its work and the short alert texts the owner turned on (Telegram,
+   never pictures), and images of people are kept only where the
    owner turned that on. The house map, diary and panorama (`house/` of each camera) hold
    house facts. The panorama keeps frames of the house because the owner turned it on
    (`house scan`, or `live --mind chatgpt` without `--no-house-scan`); it watches the whole
@@ -80,6 +83,8 @@ Read `README.md` for the human-facing overview. This file is the short, exact ve
   `places.py` (the owner's other places: looking at their cameras and turning one, `reachable`),
   `pin.py` (the owner's spoken PIN before look_everywhere and look_at_place: its hash, the wrong tries),
   `pinpad.py` (the keypad window to type that PIN instead, in a process of its own),
+  `panel/` (the home panel that `live --panel` serves: `control.py` the contract with live, `live_control.py`,
+  `server.py` HTTPS and the API of `docs/panel.md`, `devices.py` pairing, `home.py` people and settings, `web/` the page),
   `brains/` (Ollama, Aurvek), `realtime/` (Gemini, OpenAI, xAI and ElevenLabs Agents voice adapters), `live.py` (pet + conversations),
   `mind/` (the inner mind of `live --mind`: `loop.py` validates and runs each decision,
   `brain.py`, `house.py` map and diary, `panorama.py` scan, places, rechecks and checks,

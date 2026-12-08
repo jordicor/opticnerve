@@ -53,6 +53,7 @@ import requests
 from ..body import pcm16_rms
 from ..config import Config, is_loopback_url
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..proc import missing_executable_error, require_real_executable
 from ..security import mask_secret
 from ..speaker import (
@@ -635,7 +636,7 @@ class VoiceBus(_PacedOutput):
 
     def _missing_stream_fix(self) -> str:
         if self.stream_name == self.config.go2rtc_stream:
-            return "Rewrite its config and restart it: opticnerve go2rtc stop && opticnerve go2rtc start"
+            return f"Rewrite its config and restart it: {cli_name()} go2rtc stop && {cli_name()} go2rtc start"
         # write_go2rtc_config only declares the voice streams of the cameras' own go2rtc streams.
         return (
             f"opticnerve only manages each camera's own go2rtc stream (this camera's is "

@@ -328,12 +328,14 @@ class VisionSense:
                 events.extend(self._edge_motion(ts, features))
 
         face_seen = False
-        if self._face_detector is not None and not lens_unsure and ts - self._last_face_check >= settings.face_interval:
+        if self._face_detector is not None and ts - self._last_face_check >= settings.face_interval:
             self._last_face_check = ts
-            faces = list(self._face_detector(frame))
+            # A covered lens or a view with nothing in it (a blank wall a search turned to) shows nobody: the watch
+            # still hears that, or a search waiting there would think the vision sense stopped.
+            faces = [] if lens_unsure else list(self._face_detector(frame))
             if self._watch is not None:
                 self._watch.publish(Sighting(ts, tuple(faces), self._head_if_still(frame, previous_frame)))
-            if ts - self._last_any_motion <= FACE_MOTION_WINDOW_SECONDS:
+            if not lens_unsure and ts - self._last_any_motion <= FACE_MOTION_WINDOW_SECONDS:
                 face_seen, face_events = self._faces(ts, faces)
                 events.extend(face_events)
 

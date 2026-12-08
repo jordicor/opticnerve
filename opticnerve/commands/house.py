@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..mind.camera_model import model_named
 from ..mind.house import DIARY_FILE, MAP_FILE, HouseDiary, HouseMap, house_dir
 from ..mind.panorama import LABEL_MODEL, PANORAMA_DIR, SCAN_COVERAGES, Panorama
@@ -44,8 +45,8 @@ def house_text(
             lines.append(f"  {entry['at'][:16].replace('T', ' ')} [{entry.get('kind', 'note')}] {entry['text']}")
     if not lines:
         lines.append(
-            "Nothing yet: run 'opticnerve live --mind chatgpt' (or --mind ollama) and let it look around, "
-            "or 'opticnerve house scan' for a panorama."
+            f"Nothing yet: run '{cli_name()} live --mind chatgpt' (or --mind ollama) and let it look around, "
+            f"or '{cli_name()} house scan' for a panorama."
         )
     lines.append(f"Files: {folder}")
     return "\n".join(lines)
@@ -76,7 +77,7 @@ def cmd_house_show(config: Config, args: argparse.Namespace) -> None:
 def cmd_house_clear(config: Config, args: argparse.Namespace) -> None:
     if not args.yes:
         raise ConfigError(
-            "house clear erases the house map, the diary and the panorama; confirm with: opticnerve house clear --yes"
+            f"house clear erases the house map, the diary and the panorama; confirm with: {cli_name()} house clear --yes"
         )
     removed = []
     for name in (MAP_FILE, DIARY_FILE):

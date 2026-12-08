@@ -539,6 +539,9 @@ class McpServerTests(BodyFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIn("call recall at the start of a conversation", instructions)
         for guidance in MEMORY_GUIDANCE:
             self.assertIn(guidance, instructions)
+        self.assertIn(
+            "Product instructions", build_server(self.make_body(product_instructions="Product instructions")).instructions
+        )
 
 
 class McpCliTests(unittest.TestCase):
@@ -562,6 +565,26 @@ class McpCliTests(unittest.TestCase):
             # --inexact: a plain uv sync would uninstall every other extra.
             with self.assertRaisesRegex(RuntimeError, "uv sync --inexact --extra mcp"):
                 mcp_server.require_mcp()
+
+    def test_a_product_registers_its_own_package_so_its_profile_comes_along(self):
+        from opticnerve import __version__
+        from opticnerve.products import ProductProfile
+
+        product = ProductProfile(
+            name="homepet",
+            version="0.1.0",
+            engine_version=__version__,
+            description="Fixture product",
+            toolset="home",
+            persona="kawaii",
+            default_name="Fixture",
+            instructions={"en": "Product instructions", "es": "Instrucciones del producto"},
+        )
+        with temp_home(), patch.object(mcp_server, "GUI_PATH_PLATFORMS", ()):
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                self.assertEqual(main(["mcp-config", "--client", "codex"], product=product), 0)
+        self.assertIn(shell_join([sys.executable, "-m", "homepet"]), buffer.getvalue())
 
     def test_mcp_config_prints_each_client_registration(self):
         with (

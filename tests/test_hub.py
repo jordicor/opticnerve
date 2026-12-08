@@ -243,11 +243,12 @@ def seat_quiet(arbiter: VoiceArbiter, looking: Optional[Dict[str, bool]] = None,
 
 
 class FakeConversation:
-    """What carry_on needs of a session: whom it opened with, whether the pet's name was said, what was said,
-    and hand_off()."""
+    """What carry_on needs of a session: whom it is with, everyone it was with, whether the pet's name was said,
+    what was said, and hand_off()."""
 
-    def __init__(self, audience: Audience, opened_because: str = "", transcript: Any = ()):
+    def __init__(self, audience: Audience, opened_because: str = "", transcript: Any = (), before: Any = ()):
         self.audience = audience
+        self.audiences = [*before, audience]
         self.opened_because = opened_because
         self.transcript = list(transcript)
         self.handed_to = ""
@@ -355,6 +356,18 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(list(arbiter._conversations), ["kitchen"])
             seats["kitchen"].release()
             self.assertEqual(arbiter._conversations, {})
+            # Jordi talked at the salon and walked away; Ana calls the pet from the kitchen: his lines stay.
+            member = save_person("Ana", "member", ["home"], [[0.0, 1.0] + [0.0] * (EMBEDDING_SIZE - 2)], here_now())
+            arbiter = VoiceArbiter()
+            seats = seat_quiet(arbiter, salon=b"", kitchen=b"")
+            left = FakeConversation(
+                Audience("home", "salon"), "", [("t", "user", "lo mío")], before=[Audience("home", "salon", (owner,))]
+            )
+            seats["salon"].carry_on("salón", left)
+            self.assertEqual(
+                seats["kitchen"].carry_on("cocina", FakeConversation(Audience("home", "kitchen", (member,)), "name")), ""
+            )
+            self.assertEqual(left.handed_to, "")
 
     def test_two_people_the_pet_recognizes_never_share_a_conversation_nor_does_one_with_several(self):
         with temp_home():
@@ -713,6 +726,11 @@ class LookEverywhereTests(unittest.TestCase):
             self.assertEqual(outcome.image, b"JPEG")
             # The owner walked out of view: that is when the pet looks for them everywhere.
             runner.meet(lambda: Audience("home", "salon"), "talk-1", with_owner)
+            self.assertTrue(runner.run("look_everywhere", {}).result["ok"])
+            # Not by whoever of the house stayed in view when the owner walked away.
+            runner.meet(lambda: Audience("home", "salon", (member,)), "talk-1", with_owner)
+            self.assertIn("do not see your owner", runner.run("look_everywhere", {}).result["error"])
+            runner.meet(lambda: Audience("home", "salon", (owner, member)), "talk-1", with_owner)
             self.assertTrue(runner.run("look_everywhere", {}).result["ok"])
             runner.meet(lambda: Audience("home", "salon", (owner,), guests=1), "talk-1", with_owner)
             refused = runner.run("look_everywhere", {})

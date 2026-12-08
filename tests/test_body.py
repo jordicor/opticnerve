@@ -453,6 +453,7 @@ class AudioStreamTests(MediaFixture):
             if item is None:
                 break
             levels.append(item[2])
+            self.assertEqual(len(item[1]), 960, "every chunk is whole, the last one too")
         self.assertGreaterEqual(len(levels), 30)
         self.assertLess(max(levels), 1e-3)
         self.assertTrue(stream.ended)
@@ -546,7 +547,7 @@ class BodyTests(unittest.TestCase):
             self.assertIs(body.frames(), body.frames())
             self.assertIs(body.audio(), body.audio())
             body.close()
-        frame_class.assert_called_once_with(self.config, "loop-file:clip.mp4", fps=5.0, width=320, height=180, gray=False)
+        frame_class.assert_called_once_with(self.config, "loop-file:clip.mp4", fps=5.0, width=320, height=180, gray=False, keep=5)
         audio_class.assert_called_once_with(self.config, None, sample_rate=16000, chunk_ms=30)
         frame_class.return_value.close.assert_called_once()
         audio_class.return_value.close.assert_called_once()

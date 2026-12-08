@@ -21,6 +21,7 @@ from .. import __version__
 from ..config import Config
 from ..errors import ConfigError
 from ..image_edit import image_editor
+from ..launcher import cli_name
 from ..live import VOICE_VOLUME_FILE, VoiceVolume
 from ..paths import camera_runtime_file
 from ..realtime import VisionState, create_provider
@@ -47,10 +48,13 @@ ASSETS = {
 }
 
 
-NO_NAME_RECOGNIZER = (
-    "Companion voice needs local-whisper or local-http to recognize its name. "
-    "Run 'opticnerve setup --hearing' and select local speech recognition."
-)
+def no_name_recognizer() -> str:
+    return (
+        "Companion voice needs local-whisper or local-http to recognize its name. "
+        f"Run '{cli_name()} setup --hearing' and select local speech recognition."
+    )
+
+
 # The phone says why it ended a voice (End conversation, a call, a missing headset) in a short line.
 MAX_STOP_REASON_CHARS = 300
 
@@ -62,7 +66,7 @@ def prepare_attention(config, language):
 
     transcribe = local_transcriber(config, language)
     if transcribe is None:
-        raise ConfigError(NO_NAME_RECOGNIZER)
+        raise ConfigError(no_name_recognizer())
     name = pet_name(config, active_persona(config))
     # Warm the existing recognizer before microphone streaming starts.
     language = "es" if config.language == "es" else "en"
@@ -284,7 +288,7 @@ class CompanionServer:
         from ..live import local_transcriber
 
         if local_transcriber(self.config, self.config.language) is None:
-            raise ConfigError(NO_NAME_RECOGNIZER)
+            raise ConfigError(no_name_recognizer())
         for brain in self.brains:
             for language in (AUTO, configured(self.config.language).code):
                 self._provider("on-demand" if brain["vision"] else "off", brain, language)

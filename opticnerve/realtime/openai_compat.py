@@ -48,7 +48,7 @@ from ..config import Config
 from ..errors import ConfigError
 from . import RealtimeEvent, ToolSpec, require_api_key
 from .audio import alaw_decode, alaw_encode
-from .continuity import HISTORY_TOOL, history_context, recent_history
+from .continuity import history_context, recent_history
 from .transport import WebSocketAdapter
 
 TELEPHONE_RATE = 8000
@@ -121,13 +121,13 @@ def session_update_message(
                     "turn_detection": {"type": "semantic_vad", "create_response": True, "interrupt_response": True},
                     # The camera microphone hears the room from a distance; a laptop microphone is close.
                     "noise_reduction": {"type": "far_field" if telephone else "near_field"},
+                    # The person's own words: a spoken PIN is checked against them, the conversation memory
+                    # keeps them, and REC (which can close this socket) carries them on.
+                    "transcription": {"model": "gpt-transcribe"},
                 },
                 "output": output,
             },
         }
-        if HISTORY_TOOL in tools:
-            # REC can close this socket. Keep the user's words alongside the assistant's replies.
-            session["audio"]["input"]["transcription"] = {"model": "gpt-transcribe"}
     else:
         session = {
             "instructions": instructions,
@@ -197,6 +197,8 @@ class OpenAICompatRealtime(WebSocketAdapter):
         self.output_rate = self.input_rate
         super().__init__(f"{url or info.url}?{urlencode({'model': self.model})}", {"Authorization": f"Bearer {key}"})
         self._active_response = ""
+        # A response.create sent and not yet answered (response.created or an error): another waits as pending.
+        self._response_asked = False
         self._server_interrupted = False
         self._response_pending = False
         self._response_audio: Dict[str, bool] = {}
@@ -255,9 +257,14 @@ class OpenAICompatRealtime(WebSocketAdapter):
 
     async def send_text(self, text: str) -> None:
         await self._add_text(text)
-        if self._active_response:
+        await self._respond()
+
+    async def _respond(self) -> None:
+        """One response at a time: while one runs or was just asked for, the next is asked once it ends."""
+        if self._active_response or self._response_asked:
             self._response_pending = True
         else:
+            self._response_asked = True
             await self._send_json({"type": "response.create"})
 
     async def send_tool_result(self, call_id: str, name: str, result: Dict[str, Any], silent: bool) -> None:
@@ -271,10 +278,7 @@ class OpenAICompatRealtime(WebSocketAdapter):
         # A silent body action needs no new response, unless the model only called the tool and said nothing.
         if silent and self._response_audio.get(response_id, False):
             return
-        if self._active_response:
-            self._response_pending = True
-        else:
-            await self._send_json({"type": "response.create"})
+        await self._respond()
 
     async def cancel(self, unplayed_seconds: float) -> None:
         if self._active_response and not self._server_interrupted:
@@ -303,9 +307,9 @@ class OpenAICompatRealtime(WebSocketAdapter):
     # --- server events -----------------------------------------------------------------
 
     async def _after_handle(self) -> None:
-        if self._response_pending and not self._active_response:
+        if self._response_pending and not (self._active_response or self._response_asked):
             self._response_pending = False
-            await self._send_json({"type": "response.create"})
+            await self._respond()
 
     def _handle(self, message: Dict[str, Any]) -> List[RealtimeEvent]:
         kind = str(message.get("type", ""))
@@ -324,6 +328,7 @@ class OpenAICompatRealtime(WebSocketAdapter):
         if kind == "response.created":
             response = message.get("response") or {}
             self._active_response = str(response.get("id") or "response")
+            self._response_asked = False
             return []
         if kind == "input_audio_buffer.speech_started":
             if self._active_response:
@@ -337,7 +342,8 @@ class OpenAICompatRealtime(WebSocketAdapter):
         if kind == "error":
             code, text = _error_text(message)
             if code in BENIGN_ERROR_CODES:
-                return []
+                return []  # a late cancel's answer: a response.create asked meanwhile is still coming
+            self._response_asked = False  # a response.create it refused is no longer coming
             return [RealtimeEvent(kind="error", message=f"{self.description}: {text}", fatal=False)]
         return []
 

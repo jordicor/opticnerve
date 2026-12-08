@@ -236,6 +236,28 @@ class SetupTests(unittest.TestCase):
             with self.assertRaisesRegex(ConfigError, "agent language"):
                 ElevenLabsAgent(config, telephone=False, language="xx")
 
+    def test_each_camera_keeps_its_own_tools_and_agent(self):
+        with temp_home():
+            api = FakeApi()
+            with patch("requests.request", api):
+                ElevenLabsAgent(config_with_key(), telephone=False)._prepare([MOVE])
+                api.calls.clear()
+                # Another camera describes its head (or its places) its own way: a tool and an agent of its own.
+                office = dataclasses.replace(MOVE, description="Pan or tilt the office camera a tiny bit.")
+                ElevenLabsAgent(config_with_key(camera_profile="office"), telephone=False)._prepare([office])
+                self.assertEqual(
+                    [call[:2] for call in api.calls][:2], [("POST", "/convai/tools"), ("POST", "/convai/agents/create")]
+                )
+                self.assertNotIn("PATCH", [call[0] for call in api.calls])
+                api.calls.clear()
+                ElevenLabsAgent(config_with_key(), telephone=False)._prepare([MOVE])
+                self.assertEqual([call[0] for call in api.calls], ["GET"])
+
+    def test_the_pin_waits_for_no_word_and_slow_home_tools_get_time(self):
+        self.assertEqual(client_tool(dataclasses.replace(MOVE, name="verify_pin"))["pre_tool_speech"], "off")
+        for name in ("find_person", "look_at", "look_at_place", "look_everywhere"):
+            self.assertEqual(client_tool(dataclasses.replace(MOVE, name=name))["response_timeout_secs"], 120)
+
     def test_a_tool_deleted_in_the_dashboard_fails_with_the_store_to_remove(self):
         with temp_home():
             config = config_with_key()

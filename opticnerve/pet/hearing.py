@@ -29,6 +29,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 from ..config import parse_instant
 from ..errors import ConfigError
 from ..files import write_atomic
+from ..launcher import cli_name
 
 SILENCE_DB = -90.0
 # Levels: the loudest chunk of each bucket, kept for an hour.
@@ -182,6 +183,11 @@ def wav_bytes(pcm: bytes, sample_rate: int) -> bytes:
     return buffer.getvalue()
 
 
+def utc_now() -> datetime:
+    """The real time, which decides how old a kept clip is."""
+    return datetime.now(timezone.utc)
+
+
 class SoundClips:
     """The kept clips and their index (heard.jsonl, oldest first). Thread-safe within one process."""
 
@@ -202,7 +208,7 @@ class SoundClips:
             try:
                 entries.append(json.loads(line))
             except json.JSONDecodeError as exc:
-                raise ConfigError(f"Invalid {path} line {number}: {exc}. Run: opticnerve heard clear --yes") from exc
+                raise ConfigError(f"Invalid {path} line {number}: {exc}. Run: {cli_name()} heard clear --yes") from exc
         return entries
 
     def _write(self, entries: List[Dict[str, Any]]) -> None:
@@ -225,17 +231,36 @@ class SoundClips:
         with self._lock:
             write_atomic(self.folder / name, wav_bytes(pcm, sample_rate))
             entries = [old for old in self._read() if old["id"] != clip_id] + [entry]
-            oldest = at - timedelta(days=KEEP_DAYS)
-            kept = [old for old in entries if self._at(old) >= oldest][-MAX_CLIPS:]
-            for gone in entries:
-                if gone not in kept:
-                    (self.folder / gone["file"]).unlink(missing_ok=True)
-            self._write(kept)
+            self._write(self._expire_locked(entries, at))
         return entry
 
-    def entries(self, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    def _current(self, entries: List[Dict[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+        """The clips younger than KEEP_DAYS, at most MAX_CLIPS."""
+        oldest = now - timedelta(days=KEEP_DAYS)
+        return [old for old in entries if self._at(old) >= oldest][-MAX_CLIPS:]
+
+    def _expire_locked(self, entries: List[Dict[str, Any]], now: datetime) -> List[Dict[str, Any]]:
+        """The current clips; the files of the others go."""
+        kept = self._current(entries, now)
+        for gone in entries:
+            if gone not in kept:
+                (self.folder / gone["file"]).unlink(missing_ok=True)
+        return kept
+
+    def expire(self) -> None:
+        """Erase the clips past KEEP_DAYS. Only the process that keeps clips calls it ('live', which owns the
+        camera): a reader in another process ('heard list') never rewrites the index under it."""
         with self._lock:
-            entries = self._read()
+            stored = self._read()
+            entries = self._expire_locked(stored, utc_now())
+            if len(entries) != len(stored):
+                self._write(entries)
+
+    def entries(self, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """The kept clips, oldest first, read only. A clip past KEEP_DAYS is never listed or played, even before
+        'live' erases it (expire)."""
+        with self._lock:
+            entries = self._current(self._read(), utc_now())
         if since is not None:
             entries = [entry for entry in entries if self._at(entry) >= since]
         return entries
@@ -247,7 +272,7 @@ class SoundClips:
         for entry in self.entries():
             if entry["id"] == clip_id:
                 return entry
-        raise ConfigError(f"No kept sound {clip_id!r}; see: opticnerve heard list")
+        raise ConfigError(f"No kept sound {clip_id!r}; see: {cli_name()} heard list")
 
     def path(self, entry: Dict[str, Any]) -> Path:
         return self.folder / entry["file"]
@@ -315,6 +340,8 @@ class ClipKeeper:
         try:
             while (remaining := event.ts + CLIP_POST_SECONDS - self._clock()) > 0:
                 self._sleep(min(0.25, remaining))
+            if not self._allowed(event.ts - CLIP_PRE_SECONDS):
+                return
             audio = self._audio()
             elapsed = self._clock() - event.ts
             pcm = audio.recent(min(audio.buffer_seconds, CLIP_PRE_SECONDS + elapsed))

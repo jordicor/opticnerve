@@ -340,6 +340,29 @@ class SpeakerTests(unittest.TestCase):
                 send_audio_go2rtc(Config.load(), str(clip), None)
         self.assertEqual(post.call_args.kwargs["params"]["src"], f"ffmpeg:{clip.resolve()}#audio=pcma#input=file")
 
+    def test_a_process_that_waits_for_playback_returns_once_the_clip_played(self):
+        from opticnerve import speaker
+
+        with temp_home(CAMERA_ENV) as home:
+            clip = home / "hello.wav"
+            clip.write_bytes(b"RIFF")
+            with (
+                patch("opticnerve.speaker.requests.post") as post,
+                patch.object(speaker, "_wait_for_playback", True),
+                patch.object(speaker, "audio_duration_seconds", return_value=1.5),
+                patch.object(speaker.time, "sleep") as sleep,
+            ):
+                post.return_value.status_code = 200
+                post.return_value.json.return_value = {}
+                send_audio_go2rtc(Config.load(), str(clip), None)
+                sleep.assert_called_once_with(1.5 + speaker.SPEAKER_MARGIN_SECONDS)
+                # A clip whose length cannot be told fails before it plays.
+                post.reset_mock()
+                with patch.object(speaker, "audio_duration_seconds", side_effect=RuntimeError("Could not read")):
+                    with self.assertRaisesRegex(RuntimeError, "Could not read"):
+                        send_audio_go2rtc(Config.load(), str(clip), None)
+                post.assert_not_called()
+
     def test_pacer_holds_the_next_clip_until_the_previous_one_ended(self):
         pacer = SpeakerPacer(margin_seconds=0.05)
         started = time.monotonic()
@@ -523,6 +546,9 @@ class Go2rtcConfigTests(unittest.TestCase):
             self.assertEqual(go2rtc_auth(Config.load()), ("bridge", first))
             with patch.dict(os.environ, {"OPTICNERVE_GO2RTC_URL": "http://192.0.2.77:1984"}):
                 self.assertIsNone(go2rtc_auth(Config.load()))
+                with patch.dict(os.environ, {"OPTICNERVE_GO2RTC_LAN": "true"}):
+                    # 'go2rtc start' serves the LAN at that address: it asks for the same password.
+                    self.assertEqual(go2rtc_auth(Config.load()), ("bridge", first))
 
     def test_bridge_calls_send_the_api_password(self):
         with temp_home(CAMERA_ENV), patch("opticnerve.speaker.requests.get") as get:
@@ -664,6 +690,20 @@ class PtzSessionTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 session.move("left", 1.0, 0.5)
         self.assertEqual(fake.calls, ["move", "stop"])
+
+    def test_a_failed_stop_never_quotes_the_camera_password(self):
+        session, fake = self.make_session()
+        password = session.config.camera_password
+        self.assertTrue(password)
+
+        def refused(request):
+            raise OSError(f"401 for http://admin:{password}@camera/onvif")
+
+        fake.Stop = refused
+        with self.assertRaisesRegex(RuntimeError, "PTZ Stop failed") as raised:
+            session.stop()
+        self.assertNotIn(password, str(raised.exception))
+        self.assertIsNone(raised.exception.__cause__, "--debug prints the cause too, which no mask covers")
 
     def test_a_second_ctrl_c_cannot_cut_the_stop_short(self):
         session, fake = self.make_session()

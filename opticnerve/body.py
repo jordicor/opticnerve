@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 import wave
 from array import array
 from collections import deque
@@ -702,8 +703,8 @@ class AudioStream(_FfmpegStream):
     def _consume(self, stdout: Any) -> None:
         while True:
             data = stdout.read(self._chunk_bytes)
-            if len(data) < 2:
-                return
+            if len(data) < self._chunk_bytes:
+                return  # the source ended: part of a chunk is no chunk for the processing or the speech activity
             now = self._clock()
             if self.processor is not None:
                 data = self.processor.capture(data, now)
@@ -717,8 +718,6 @@ class AudioStream(_FfmpegStream):
                 self._cond.notify_all()
             for subscriber in subscribers:
                 self._subscriber_drops += _offer(subscriber, (now, data, rms))
-            if len(data) < self._chunk_bytes:
-                return
 
     def _on_stopped(self) -> None:
         with self._cond:
@@ -807,7 +806,9 @@ class Body:
         self._audio_options: Dict[str, Any] = {"sample_rate": audio_rate, "chunk_ms": audio_chunk_ms}
         if audio_processor is not None:
             self._audio_options["processor"] = audio_processor
-        self._frame_options: Dict[str, Any] = {"fps": fps, "width": width, "height": height, "gray": gray}
+        # A second of frames stays readable (recent()): recognizing people on a source without keyframes (a file,
+        # a webcam) votes over several of them.
+        self._frame_options: Dict[str, Any] = {"fps": fps, "width": width, "height": height, "gray": gray, "keep": math.ceil(fps)}
         if config.is_usb_camera:
             # One sharp USB feed serves recognition, watching, conversations, and detail inspection.
             self._frame_options.update(width=1920, height=1080)
@@ -1042,6 +1043,30 @@ class DiscreetBody:
         }
 
 
+class _RecordingPresets:
+    """Camera presets at the simulated head's positions, for the life of its body."""
+
+    def __init__(self, body: RecordingBody):
+        self.body = body
+        self.saved: Dict[str, Tuple[str, Tuple[float, float]]] = {}
+
+    def presets(self) -> List[Dict[str, str]]:
+        return [{"token": token, "name": name} for token, (name, _) in self.saved.items()]
+
+    def save_preset(self, name: str) -> str:
+        token = uuid.uuid4().hex
+        self.saved[token] = (name, self.body.position())
+        return token
+
+    def remove_preset(self, token: str) -> None:
+        del self.saved[token]
+
+    def goto_preset(self, token: str) -> str:
+        _, position = self.saved[token]
+        self.body.look_at(*position)
+        return token
+
+
 class RecordingBody:
     """Drop-in stand-in for Body that never touches the camera head or speaker.
 
@@ -1083,7 +1108,9 @@ class RecordingBody:
         self._audio_options: Dict[str, Any] = {"sample_rate": audio_rate, "chunk_ms": audio_chunk_ms}
         if audio_processor is not None:
             self._audio_options["processor"] = audio_processor
-        self._frame_options: Dict[str, Any] = {"fps": fps, "width": width, "height": height, "gray": gray}
+        # A second of frames stays readable (recent()): recognizing people on a source without keyframes (a file,
+        # a webcam) votes over several of them.
+        self._frame_options: Dict[str, Any] = {"fps": fps, "width": width, "height": height, "gray": gray, "keep": math.ceil(fps)}
         self._frames: Optional[FrameStream] = None
         self._audio: Optional[AudioStream] = None
         self._lock = threading.Lock()
@@ -1092,6 +1119,7 @@ class RecordingBody:
         self._speaking_until = 0.0
         validate_position(*position)
         self._position = (float(position[0]), float(position[1]))
+        self.ptz = _RecordingPresets(self)
 
     def _record(self, action: Dict[str, Any]) -> Dict[str, Any]:
         entry = {"dry_run": True, **action}

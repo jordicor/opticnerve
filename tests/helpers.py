@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 from unittest.mock import patch
 
-from opticnerve import paths
+from opticnerve import launcher, paths
 from opticnerve.errors import ConfigError
 
 CAMERA_ENV = {
@@ -23,6 +23,7 @@ ISOLATED_PREFIXES = (
     "ELEVENLABS_",
     "AURVEK_",
     "OPENAI_",
+    "TELEGRAM_",
     "ANTHROPIC_",
     "DEEPGRAM_",
     "GEMINI_",
@@ -65,7 +66,8 @@ def temp_home(env: Optional[Dict[str, str]] = None, keyring: Optional[FakeKeyrin
     """Isolated bridge home and environment, so tests never read the developer's real config.
 
     The operating system's keyring is never reached either: without a ``keyring`` this
-    computer has none, as on a headless machine.
+    computer has none, as on a headless machine. The command that messages name starts as
+    'opticnerve' and is restored afterwards, since cli.main with a product changes it.
     """
     no_keyring = ConfigError("No operating-system keyring answers on this computer (tests)")
     system_keyring = patch(
@@ -79,7 +81,11 @@ def temp_home(env: Optional[Dict[str, str]] = None, keyring: Optional[FakeKeyrin
         values = {key: value for key, value in os.environ.items() if not key.startswith(ISOLATED_PREFIXES)}
         values.update(env or {})
         values[paths.HOME_ENV] = directory
-        with patch.dict(os.environ, values, clear=True), system_keyring:
+        with (
+            patch.dict(os.environ, values, clear=True),
+            system_keyring,
+            patch("opticnerve.launcher._command", launcher.DEFAULT),
+        ):
             paths.set_home(None)
             yield Path(directory)
 

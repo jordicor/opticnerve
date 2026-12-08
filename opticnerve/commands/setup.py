@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 from ..config import LANGUAGES
 from ..discovery import DEFAULT_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS, describe_device, discover
+from ..launcher import cli_name
 from ..proc import print_json
 from ..secret_store import STORES
 from ..setup_wizard import run_setup
@@ -23,7 +24,7 @@ def format_discovery(result: Dict[str, Any], timeout: float) -> str:
     if devices:
         lines.append(f"Found {len(devices)} ONVIF device(s) in {timeout:g} s:")
         lines.extend(f"  {describe_device(device)}" for device in devices)
-        lines.append("Next: opticnerve setup")
+        lines.append(f"Next: {cli_name()} setup")
     else:
         lines.extend(
             [
@@ -60,7 +61,7 @@ def register(sub: Any) -> None:
         action="store_true",
         help="For AI agents and scripts: no prompts; answers come from flags and secrets from files a human wrote.",
     )
-    setup_p.add_argument("--host", default=None, help="Camera IP address or hostname (find it with: opticnerve discover).")
+    setup_p.add_argument("--host", default=None, help=f"Camera IP address or hostname (find it with: {cli_name()} discover).")
     setup_p.add_argument(
         "--user",
         default=None,

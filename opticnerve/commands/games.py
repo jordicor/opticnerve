@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from contextlib import ExitStack, contextmanager
+from pathlib import Path
 from typing import Any, Callable, Iterator, Tuple
 
 from .. import memory
@@ -25,6 +26,7 @@ from ..games.statues import (
     MusicTrack,
     SpeakerMusic,
     StatuesGame,
+    check_music_request,
     generated_music,
     validate_video_latency,
 )
@@ -131,7 +133,8 @@ def cmd_red_light(config: Config, args: argparse.Namespace) -> int:
 
 
 def music_factory(config: Config, args: argparse.Namespace, options: GameOptions, events: EventLog) -> Callable[[Any], Any]:
-    """Resolve the music choice up front (fail fast); the player itself needs the body."""
+    """Check the music choice up front (fail fast); the player needs the body, and generated music, which spends
+    ElevenLabs credits, is made only once the camera is reserved."""
     if args.music_external:
         return lambda body: ExternalMusic()
     if args.music_generate:
@@ -141,15 +144,22 @@ def music_factory(config: Config, args: argparse.Namespace, options: GameOptions
             raise ConfigError(
                 f"--music-seconds ({args.music_seconds:g}) must be at least the longest dance, --max-wait ({options.max_wait:g})"
             )
-        path = generated_music(config, args.music_prompt, args.music_seconds, args.seed)
+        check_music_request(config, args.music_prompt)
+
+        def track() -> Path:
+            return generated_music(config, args.music_prompt, args.music_seconds, args.seed)
+
     else:
         path = resolve_cwd_path(args.music)
         if not path.is_file():
             raise ConfigError(f"Music file does not exist: {path}")
 
+        def track() -> Path:
+            return path
+
     def make(body: Any) -> SpeakerMusic:
         speaker = DryRunSpeaker(events) if args.dry_run else body.speaker
-        return SpeakerMusic(speaker, MusicTrack(path, games_dir(), options.max_wait))
+        return SpeakerMusic(speaker, MusicTrack(track(), games_dir(), options.max_wait))
 
     return make
 

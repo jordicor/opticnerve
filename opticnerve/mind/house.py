@@ -17,12 +17,12 @@ import json
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import paths
 from ..errors import ConfigError
 from ..files import write_atomic
-from ..ptz import position_degrees
+from .camera_model import CameraModel
 
 HOUSE_DIR = "house"
 MAP_FILE = "map.json"
@@ -164,9 +164,10 @@ class HouseMap:
 class HouseDiary:
     """Append-only notes for the next instance: what happened in the house, when, and where the head looked."""
 
-    def __init__(self, camera: str):
+    def __init__(self, camera: str, on_entry: Optional[Callable[[str, datetime], None]] = None):
         self.path = house_dir(camera) / DIARY_FILE
         self._lock = threading.Lock()
+        self._on_entry = on_entry
 
     def append(
         self, text: str, when: datetime, *, pan: Optional[float] = None, tilt: Optional[float] = None, kind: str = "note"
@@ -182,6 +183,8 @@ class HouseDiary:
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
             self._trim_locked()
+        if self._on_entry is not None:
+            self._on_entry(kind, when)
         return entry
 
     def entries(self) -> List[Dict[str, Any]]:
@@ -215,10 +218,11 @@ class HouseDiary:
         write_atomic(self.path, kept.encode("utf-8"))
 
 
-def house_prompt(position: Tuple[float, float], house_map: HouseMap, diary: HouseDiary) -> str:
-    """Where the head points and what the pet knows about its house, for a conversation's instructions."""
+def house_prompt(position: Tuple[float, float], model: CameraModel, house_map: HouseMap, diary: Optional[HouseDiary]) -> str:
+    """Where the head points (in the degrees of this camera's head, as the mind's situation gives them) and what the
+    pet knows about its house, for a conversation's instructions; its diary only when given (its people's)."""
     pan, tilt = position
-    pan_degrees, tilt_degrees = position_degrees(pan, tilt)
+    pan_degrees, tilt_degrees = round(pan * model.pan_deg), round(tilt * model.tilt_deg)
     lines = [
         f"Your head points at pan {pan:+.2f}, tilt {tilt:+.2f} (about {pan_degrees} and {tilt_degrees} degrees from the "
         "center of each axis). look_at turns it to an absolute position."
@@ -227,7 +231,7 @@ def house_prompt(position: Tuple[float, float], house_map: HouseMap, diary: Hous
     if known:
         lines.append("What you have seen around the house with this head (pan, tilt: what is there):")
         lines.extend(f"- {zone['pan']:+.1f}, {zone['tilt']:+.1f}: {zone['note']}" for zone in known)
-    recent = diary.recent(PROMPT_DIARY_ENTRIES)
+    recent = [] if diary is None else diary.recent(PROMPT_DIARY_ENTRIES)
     if recent:
         lines.append("Your latest diary notes:")
         lines.extend(f"- {entry['at'][:16].replace('T', ' ')}: {entry['text']}" for entry in recent)

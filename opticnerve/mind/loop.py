@@ -30,7 +30,7 @@ import uuid
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
 from .. import paths
@@ -66,8 +66,15 @@ TALK_SETTLE_SECONDS = 15.0
 GREET_ABOUT = (
     "Someone in the house wants to talk with you: you looked for them and turned to them. Greet them warmly and briefly."
 )
-# For this long after quiet hours end, the first person around may hear about the night (once).
+# For this long after quiet hours end, the first person of the house around may hear about the night (once).
 MORNING_SUMMARY_MINUTES = 240
+VISION_OFF = "image sharing was turned off: no pictures now"
+NIGHT_NOT_HERE = "the night is told only to someone of the house, and nobody of the house is in view now"
+# How long the mind waits for the pictures that tell who is in view (the stream shows a turn about 2 s late, the
+# keyframes come every 2 s and two of them are needed) before it takes them for a guest.
+HOUSEHOLD_WAIT_SECONDS = 8.0
+# The latest notes, and the latest times someone was in view, that the night summary carries.
+NIGHT_SUMMARY_NOTES = 5
 DAY_LOOK_SPEED = 0.3
 NIGHT_LOOK_SPEED = 0.15
 MIN_LOOK_DISTANCE = 0.05
@@ -77,7 +84,7 @@ RECENT_EVENTS = 8
 RECENT_DIARY = 6
 RECENT_LIGHT_CHANGES = 4
 PERFORM_TIMEOUT_SECONDS = 120.0
-# Consecutive brain failures (network, sign-in, nonsense) before the mind gives up; the pet goes on.
+# Consecutive brain failures (network, sign-in, nonsense) before the mind gives up, and the run with it.
 MAX_FAILURES = 3
 # A frame whose color channels differ less than this on average is the camera's infrared gray image.
 NIGHT_VISION_COLOR = 0.02
@@ -115,8 +122,9 @@ OWN_MOTION_SECONDS = 15.0
 
 Log = Callable[[Dict[str, Any]], None]
 Frame = Callable[[], bytes]
-# Opens a conversation in which the pet speaks first: "opening", or why not (ConversationLoop.call).
-Call = Callable[[str], str]
+# Opens a conversation in which the pet speaks first, with what only the household may hear after the cue:
+# "opening", or why not (ConversationLoop.call).
+Call = Callable[[str, str], str]
 
 
 class DecisionError(ValueError):
@@ -140,6 +148,7 @@ class Decision:
     diary: Optional[str]
     why: str
     interest: Optional[int] = None
+    diary_kind: str = "note"
 
 
 def load_catalog(config: Config) -> Catalog:
@@ -187,7 +196,9 @@ def mind_instructions(config: Config, catalog: Catalog) -> str:
             " whose details matter. The next observation includes the zoomed image; do not scan or"
             " infer identities from digital enlargement alone."
         )
-    return persona.prompt(config.language, pet_name(config, persona)) + "\n\n" + text
+    # The product the pet lives in (its profile) says what it is for, for its mind as for its conversations.
+    product = f"\n\n{config.product_instructions}" if config.product_instructions else ""
+    return persona.prompt(config.language, pet_name(config, persona)) + "\n\n" + text + product
 
 
 def parse_decision(raw: str) -> Decision:
@@ -214,6 +225,7 @@ def parse_decision(raw: str) -> Decision:
         diary=clean_line(diary) if isinstance(diary, str) and diary.strip() else None,
         why=clean_line(data.get("why") or ""),
         interest=interest,
+        diary_kind=data.get("diary_kind") if data.get("diary_kind") in ("light", "dark", "dawn", "noise") else "note",
     )
 
 
@@ -394,6 +406,8 @@ class InnerMind:
         sound: Any = None,
         muted: bool = False,
         still_camera: Optional[Callable[[], Any]] = None,
+        vision: Any = None,
+        initiative: Callable[[], bool] = lambda: True,
     ):
         """greet: the first turn looks for someone and opens a conversation (it needs a ``call``).
         ``watch`` (a FaceWatch fed by the vision sense) lets it look for someone before it talks.
@@ -401,12 +415,16 @@ class InnerMind:
         ``labeler`` builds the model that boxes the things of a scan; ``sound`` (pet/hearing.SoundLevels)
         tells it how loud the house has been. ``muted`` ('live --mute'): it never speaks nor plays a sound.
         ``still_camera`` makes the full-resolution camera of a scan or a recheck (a context manager giving a
-        panorama.StillCamera), by default one of its own on the body; live lends it recognition's stream."""
+        panorama.StillCamera), by default one of its own on the body; live lends it recognition's stream.
+        ``vision`` (realtime.VisionState) is the run's image sharing: while it is off ("close your eyes", --vision
+        off) the mind takes no picture, sends none to its brain and scans nothing."""
         if day_interval < MIN_GAP_SECONDS or night_interval < MIN_GAP_SECONDS:
             raise ConfigError(f"Inner-mind intervals must be at least {MIN_GAP_SECONDS:g}s")
         self.config = config
         self._engine: Any = None
         self._call: Optional[Call] = None
+        self._household: Optional[Callable[[], Optional[bool]]] = None
+        self._initiative = initiative
         self._greet = greet
         self._body = body
         self._brain = brain
@@ -416,6 +434,7 @@ class InnerMind:
         self._labeler = labeler
         self._sound = sound
         self._muted = muted
+        self._vision = vision
         self._still_camera = still_camera or self._own_still_camera
         self._scan_tried: Dict[str, float] = {}
         self._check_result: Optional[Dict[str, Any]] = None
@@ -452,11 +471,13 @@ class InnerMind:
 
     # --- control -------------------------------------------------------------------------
 
-    def attach(self, engine: Any, call: Optional[Call] = None) -> None:
+    def attach(self, engine: Any, call: Optional[Call] = None, household: Optional[Callable[[], Optional[bool]]] = None) -> None:
         """The pet engine that runs the mind's actions (it is built after the mind: it calls observe_event),
-        and how to open a conversation in which the pet speaks first (none: no "talk")."""
+        how to open a conversation in which the pet speaks first (none: no "talk"), and whether everyone in view
+        is someone of this place it recognized (None while no picture tells; none: never): the night is theirs."""
         self._engine = engine
         self._call = call
+        self._household = household
 
     def start(self) -> None:
         if self._engine is None:
@@ -470,9 +491,12 @@ class InnerMind:
         self._wake.set()
 
     def join(self, timeout: Optional[float] = None) -> None:
+        """Wait for the loop; raises why it gave up, if it did."""
         self._thread.join(timeout)
         if self._thread.is_alive():
             raise RuntimeError(f"The inner mind did not stop within {timeout:g}s")
+        if self.error is not None:
+            raise self.error
 
     def keep_post(self, post: Optional[Tuple[float, float]]) -> None:
         """Where someone asked the head to stay in a conversation ("keep looking at the sofa until I say"), shown
@@ -532,8 +556,10 @@ class InnerMind:
                 self._log("mind_error", error=mask_secret(str(exc)) or type(exc).__name__, failures=self._failures)
                 looked = False
             if self._failures >= MAX_FAILURES:
-                self.error = RuntimeError(f"The inner mind failed {self._failures} times in a row; the pet goes on without it")
+                self.error = RuntimeError(f"The inner mind failed {self._failures} times in a row; the run stops")
                 self._log("mind_stopped", reason=str(self.error))
+                # A guardian that no longer looks must not seem to keep watch: the whole run ends with this error.
+                self._engine.stop()
                 return
             next_reason = "after_look" if looked else "timer"
             delay = FOLLOW_UP_SECONDS if looked else (self._night_interval if self._quiet() else self._day_interval)
@@ -555,12 +581,20 @@ class InnerMind:
             target = min(deadline, earliest) if urgent else deadline
             self._wake.wait(max(0.05, min(5.0, target - now)))
 
+    def _sharing(self, revision: Optional[int]) -> bool:
+        """Whether image sharing still allows what a turn captured at ``revision`` (always without a VisionState)."""
+        return self._vision is None or self._vision.allows(revision)
+
     def turn(self, reason: str) -> bool:
         """One decision; True when the head turned somewhere new."""
         state = self._engine.state
         if state not in ("idle", "attentive") or self._clock() < self._quiet_until:
             self._log("mind_skip", reason=reason, pet_state="talking" if state in ("idle", "attentive") else state)
             return False
+        if self._vision is not None and self._vision.mode == "off":
+            self._log("mind_skip", reason=reason, vision="off")
+            return False
+        sharing = None if self._vision is None else self._vision.revision
         now = self._wall_clock()
         quiet = self._quiet()
         position = self._body.position()
@@ -572,7 +606,7 @@ class InnerMind:
         recheck = None if holding_post else self._due_recheck(light, now)
         if recheck is not None:
             # A stop someone hid is due for another look: this turn is that look, not a decision.
-            self._recheck(recheck, light, quiet, now)
+            self._recheck(recheck, light, quiet, now, sharing)
             return True
         situation = self.situation(reason, now, quiet, position, light, brightness)
         images = [jpeg]
@@ -588,6 +622,9 @@ class InnerMind:
             situation["detail_image"] = {"image": len(images) + 1, "note": "Previous detail inspection; wide view restored"}
             images.append(self._detail_image)
             self._detail_image = None
+        if not self._sharing(sharing):
+            self._log("mind_skip", reason=reason, vision="turned off")
+            return False
         started = self._clock()
         raw = self._brain.think(
             self.instructions,
@@ -596,6 +633,9 @@ class InnerMind:
         )
         seconds = round(self._clock() - started, 2)
         del jpeg, images
+        if not self._sharing(sharing):
+            self._log("mind", reason=reason, result=f"refused: {VISION_OFF}", seconds=round(seconds, 2))
+            return False
         decision = parse_decision(raw)
         self.turns += 1
         with self._lock:
@@ -603,18 +643,20 @@ class InnerMind:
         if decision.see:
             self.map.record(position[0], position[1], decision.see, light, now, decision.interest)
         if decision.diary:
-            self.diary.append(decision.diary, now, pan=position[0], tilt=position[1])
+            self.diary.append(decision.diary, now, pan=position[0], tilt=position[1], kind=decision.diary_kind)
         result: Optional[str] = None
         steps: List[Step] = []
         refused = None
         detail_ready = False
-        if decision.action["type"] == "talk":
+        if decision.action["type"] in ("scan", "check", "inspect_detail") and not self._sharing(sharing):
+            refused = VISION_OFF
+        elif decision.action["type"] == "talk":
             about, refused = check_talk(decision.action, quiet=quiet, can_talk=situation["can_talk"])
             if about is not None:
                 find = decision.action.get("in_view") is not True
-                result = self._talk(about, find=find, now=now, told_night="night_summary" in situation)
+                result = self._talk(about, find=find, now=now, told_night="night_summary" in situation, sharing=sharing)
         elif decision.action["type"] == "scan":
-            result = self._scan(quiet=quiet, light=light, coverage=decision.action.get("coverage", "quick"))
+            result = self._scan(quiet=quiet, light=light, coverage=decision.action.get("coverage", "quick"), sharing=sharing)
         elif decision.action["type"] == "check":
             result = self._check(quiet=quiet, light=light)
         elif decision.action["type"] == "inspect_detail":
@@ -631,9 +673,10 @@ class InnerMind:
                     self._detail_image = self._body.inspect_detail(factor)
                     return True
 
-                result = self._perform(
-                    "mind-detail", [Step("look", {"pan": position[0], "tilt": position[1]})], after_step=capture_detail
-                )
+                # It stays where it looks: a look step for its body to hold, with the speed every look step needs.
+                speed = NIGHT_LOOK_SPEED if quiet else DAY_LOOK_SPEED
+                step = Step("look", {"pan": position[0], "tilt": position[1], "speed": speed})
+                result = self._perform("mind-detail", [step], after_step=capture_detail)
                 detail_ready = not result
         else:
             steps, refused = plan_action(
@@ -644,8 +687,11 @@ class InnerMind:
                 position=position,
                 allow_up=reason.startswith("event:"),
                 places=self._panorama.places() if self._panorama is not None else (),
-                muted=self._muted,
+                muted=self._muted or not self._initiative(),
             )
+            # The night is said aloud only while someone of the house is still in view.
+            if "night_summary" in situation and any(step.action == "say" for step in steps) and not self._household_in_view():
+                steps, refused = [], NIGHT_NOT_HERE
         if refused:
             result = f"refused: {refused}"
         looked = detail_ready
@@ -749,7 +795,7 @@ class InnerMind:
             situation["speech_note"] = speech_note
         if talk_note and talk_note != speech_note:
             situation["talk_note"] = talk_note
-        if present and self._night_summary_due(now, quiet):
+        if present and self._night_summary_due(now, quiet) and self._household_in_view():
             situation["night_summary"] = self._night_summary(now)
         return situation
 
@@ -759,15 +805,15 @@ class InnerMind:
         The night is told too when it is due. Logs a "mind_greet" record; never turns on its own after."""
         now = self._wall_clock()
         quiet = self._quiet()
-        if quiet:
+        if quiet or not self._initiative():
             self._log("mind_greet", result="refused: quiet hours: no voice")
             return False
-        about = GREET_ABOUT
-        told_night = self._night_summary_due(now, quiet)
-        if told_night:
-            summary = json.dumps(self._night_summary(now), ensure_ascii=False)
-            about += f" Then tell them in one or two sentences what you noticed during the night: {summary}"
-        result = self._talk(about, find=True, now=now, told_night=told_night)
+        if self._vision is not None and self._vision.mode == "off":
+            self._log("mind_greet", result="refused: image sharing is off: the pet does not look for anyone")
+            return False
+        sharing = None if self._vision is None else self._vision.revision
+        night = self._night_summary_due(now, quiet)
+        result = self._talk(GREET_ABOUT, find=True, now=now, told_night=False, night_if_household=night, sharing=sharing)
         self._log("mind_greet", result=result)
         return False
 
@@ -796,7 +842,7 @@ class InnerMind:
     def _has_panorama(self) -> bool:
         return self._panorama is not None and self._panorama.exists and self._panorama.orientation["status"] != "misaligned"
 
-    def _scan(self, *, quiet: bool, light: str, coverage: str = "quick") -> str:
+    def _scan(self, *, quiet: bool, light: str, coverage: str = "quick", sharing: Optional[int] = None) -> str:
         """The whole house in one go, outside the motion budget: one full-resolution still per stop, kept
         as the reference of the light it is seen in, the things in it named by the labeler. People are
         kept too: the stops they were in are rechecked later, and their presence goes to the diary."""
@@ -821,7 +867,8 @@ class InnerMind:
         since = self._since_scan(light)
         if since is not None and since < SCAN_MIN_GAP_SECONDS and self._panorama.orientation["status"] != "misaligned":
             return f"refused: the house was mapped in this light {round(since / 60)} minutes ago"
-        detector = yunet_detector()
+        # Counts the people at each stop (to look again once they left); with --no-faces the labeler's boxes do.
+        detector = None if self._watch is None else yunet_detector()
         start = self._body.position()[0]
         stops = scan_stops(start, self._panorama.model(), coverage=coverage)
         ways = scan_approaches(stops, start)
@@ -833,8 +880,8 @@ class InnerMind:
 
             def capture(index: int) -> bool:
                 pan, tilt = stops[index]
-                if not self._at(pan, tilt):
-                    return False  # the look did not happen: the frame would be of somewhere else
+                if not self._at(pan, tilt) or not self._sharing(sharing):
+                    return False  # the look did not happen (the frame would be of somewhere else), or eyes closed
                 try:
                     tiles.append(capture_stop(camera.get(), pan, tilt, ways[index], detector))
                 except Exception as exc:  # raised again below, on the mind's own thread
@@ -848,12 +895,22 @@ class InnerMind:
         if why:
             return f"not done: {why}"
         self._scan_tried[light] = self._clock()
+        if not self._sharing(sharing):
+            return f"not done: {VISION_OFF}"
         seen = scan_light(tiles)
         if seen not in REFERENCES:
             return "not done: too dark to see anything"
         started = self._clock()
         model = self._panorama.model()
-        results, places, refined = map_scan(tiles, self._labeler(), model)
+        labeler = self._labeler()
+
+        def label(picture: bytes) -> List[Dict[str, Any]]:
+            # Image sharing may close while the stops are labeled: the ones left are not sent.
+            return labeler(picture) if self._sharing(sharing) else []
+
+        results, places, refined = map_scan(tiles, label, model)
+        if not self._sharing(sharing):
+            return f"not done: {VISION_OFF}"
         now = self._wall_clock()
         moved = self._panorama.orientation["status"] == "misaligned"
         self._panorama.save_scan(results, places, refined, now=now, coverage=coverage)
@@ -890,7 +947,7 @@ class InnerMind:
             return None
         return self._panorama.due_recheck(light, now)
 
-    def _recheck(self, stop: Dict[str, Any], light: str, quiet: bool, now: datetime) -> str:
+    def _recheck(self, stop: Dict[str, Any], light: str, quiet: bool, now: datetime, sharing: Optional[int] = None) -> str:
         """Look again at a stop someone hid during the scan: still there, try later; gone, that stop of the
         reference is taken again (with what the person hid)."""
         from ..pet.faces import yunet_detector
@@ -905,10 +962,11 @@ class InnerMind:
         with StillOnDemand(self._still_camera) as camera:
 
             def capture(_: int) -> bool:
-                if not self._at(stop["pan"], stop["tilt"]):
+                if not self._at(stop["pan"], stop["tilt"]) or not self._sharing(sharing):
                     return False
                 try:
-                    tiles.append(capture_stop(camera.get(), stop["pan"], stop["tilt"], way, yunet_detector()))
+                    detector = None if self._watch is None else yunet_detector()
+                    tiles.append(capture_stop(camera.get(), stop["pan"], stop["tilt"], way, detector))
                 except Exception as exc:  # raised again below, on the mind's own thread
                     errors.append(exc)
                     return False
@@ -921,8 +979,18 @@ class InnerMind:
         if why or not tiles:
             self._log("mind_recheck", stop=index, result=f"not done: {why or 'no frame'}")
             return f"not done: {why or 'no frame'}"
+        if not self._sharing(sharing):
+            self._log("mind_recheck", stop=index, result=f"not done: {VISION_OFF}")
+            return f"not done: {VISION_OFF}"
         tile = tiles[0]
-        objects = [] if tile.faces else label_images([decode(tile.jpeg)], self._labeler())[0]
+        objects: List[Dict[str, Any]] = []
+        if not tile.faces:
+            labeler = self._labeler()
+            # Image sharing may close while the labeler is made ready: then the picture is not sent.
+            objects = label_images([decode(tile.jpeg)], lambda picture: labeler(picture) if self._sharing(sharing) else [])[0]
+        if not self._sharing(sharing):
+            self._log("mind_recheck", stop=index, result=f"not done: {VISION_OFF}")
+            return f"not done: {VISION_OFF}"
         _, persons = split_boxes(objects)
         people = max(tile.faces, len(persons))
         if people or tile.light != light:
@@ -1004,15 +1072,36 @@ class InnerMind:
 
     # --- talking -----------------------------------------------------------------------------
 
-    def _talk(self, about: str, *, find: bool, now: datetime, told_night: bool) -> str:
-        """Open a conversation in which the pet speaks first; when ``find``, look for the person first."""
+    def _talk(
+        self,
+        about: str,
+        *,
+        find: bool,
+        now: datetime,
+        told_night: bool,
+        night_if_household: bool = False,
+        sharing: Optional[int] = None,
+    ) -> str:
+        """Open a conversation in which the pet speaks first; when ``find``, look for the person first (only while
+        image sharing still allows what the turn saw at ``sharing``). ``told_night``: ``about`` tells the night;
+        ``night_if_household``: it is added once the person faced is someone of the house (the greeting on start)."""
         if self._call is None:
             return "refused: there are no conversations in this run"
         if find:
-            pan, why = self._seek()
+            if not self._sharing(sharing):
+                return f"refused: {VISION_OFF}"
+            pan, why = self._seek(sharing)
             if pan is None:
                 return f"not done: {why}; the conversation did not open"
-        status = self._call(talk_cue(about))
+        if told_night and not self._household_in_view():
+            return f"refused: {NIGHT_NOT_HERE}"
+        night = ""
+        if night_if_household and self._household_in_view():
+            summary = json.dumps(self._night_summary(now), ensure_ascii=False)
+            # Only if they are still the household's when it opens (the conversation checks).
+            night = f" [Then tell them in one or two sentences what you noticed during the night: {summary}]"
+            told_night = True
+        status = self._call(talk_cue(about), night)
         if status != "opening":
             return f"refused: the conversation could not open ({status})"
         self._last_speech = self._last_talk = self._clock()
@@ -1022,14 +1111,14 @@ class InnerMind:
             self.diary.append("told the night in a conversation", now, kind="morning")
         return "done: the conversation opens and you speak first"
 
-    def _seek(self) -> Tuple[Optional[float], str]:
-        """Find someone and face them: (pan, "") or (None, why not). Faces first; the brain only if none showed."""
+    def _seek(self, sharing: Optional[int] = None) -> Tuple[Optional[float], str]:
+        """Find someone and face them: (pan, "") or (None, why not). Faces first; the brain only if none showed,
+        and only while image sharing still allows it."""
         if self._watch is None:
             return None, "there is no face detection in this run"
         started = self._clock()
-        sweep = Sweep(
-            self._body, self._watch, model=model_named(self.config.camera_model), snapshot=self._frame, clock=self._clock
-        )
+        model = model_named(self.config.camera_model)
+        sweep = Sweep(self._body, self._watch, model=model, snapshot=self._frame, clock=self._clock)
         found = sweep.in_view()
         stops: Tuple[float, ...] = ()
         if found is None:
@@ -1039,6 +1128,8 @@ class InnerMind:
             errors: List[BaseException] = []
 
             def check(index: int) -> bool:
+                if not self._at(stops[index], SEEK_TILT):
+                    return False  # the head did not get there (no moves left): its picture would be another place
                 try:
                     return not sweep.check(stops[index])
                 except Exception as exc:  # raised again below, on the mind's own thread
@@ -1057,7 +1148,9 @@ class InnerMind:
         if found is None:
             thinking = self._clock()
             try:
-                index = ask_brain(self._brain, sweep.stops, sweep.pictures)
+                if not self._sharing(sharing):
+                    return None, VISION_OFF
+                index = ask_brain(self._brain, sweep.stops, sweep.pictures, model)
             except SeekError as exc:
                 raise DecisionError(f"seek: {exc}") from exc
             brain_seconds = round(self._clock() - thinking, 2)
@@ -1112,6 +1205,19 @@ class InnerMind:
         now = self._wall_clock()
         return window is not None and time_in_window(now.hour * 60 + now.minute, window)
 
+    def _household_in_view(self) -> bool:
+        """Whether everyone in view is someone of this place the pet recognized (what the house noticed is theirs,
+        AGENTS.md rule 5): asked until a picture tells, at most HOUSEHOLD_WAIT_SECONDS; a guest otherwise."""
+        if self._household is None:
+            return False
+        deadline = self._clock() + HOUSEHOLD_WAIT_SECONDS
+        while True:
+            answer = self._household()
+            if answer is not None:
+                return answer
+            if self._clock() >= deadline or self._stop.wait(0.5):
+                return False
+
     def _night_summary_due(self, now: datetime, quiet: bool) -> bool:
         """The first hours after quiet hours ended today, until the night was told (a "morning" diary entry).
 
@@ -1126,7 +1232,7 @@ class InnerMind:
         return not any(entry.get("kind") == "morning" and entry["at"].startswith(today) for entry in self.diary.entries())
 
     def _can_speak(self, quiet: bool, present: bool) -> Tuple[bool, Optional[str]]:
-        if self._muted:
+        if self._muted or not self._initiative():
             return False, MUTED_NOTE
         if quiet:
             return False, "quiet hours"
@@ -1164,11 +1270,28 @@ class InnerMind:
         self._log("mind_light", **{key: value for key, value in change.items() if key != "at"})
 
     def _night_summary(self, now: datetime) -> Dict[str, Any]:
-        today = now.strftime("%Y-%m-%d")
-        entries = [entry for entry in self.diary.entries() if entry["at"].startswith(today)]
-        light = [{"at": entry["at"][11:16], "text": entry["text"]} for entry in entries if entry.get("kind") == "light"]
-        notes = [{"at": entry["at"][11:16], "text": entry["text"]} for entry in entries if entry.get("kind") == "note"]
-        return {"light_changes": light, "notes": notes[-5:], "zones_known": len(self.map.known())}
+        """What the diary holds since the last quiet hours began, before midnight too: the light changes, when
+        someone was in view (never who a stranger was) and the latest notes."""
+        start, end = self.config.quiet_hours  # due only with quiet hours
+        since_end = (now.hour * 60 + now.minute - end) % (24 * 60)
+        began = (now - timedelta(minutes=since_end + (end - start) % (24 * 60))).replace(second=0, microsecond=0)
+        entries = [
+            {"at": entry["at"][11:16], "text": entry["text"], "kind": entry.get("kind")}
+            for entry in self.diary.entries()
+            if parse_instant(entry["at"], self.diary.path) >= began
+        ]
+
+        def of(kind: str) -> List[Dict[str, str]]:
+            return [{"at": entry["at"], "text": entry["text"]} for entry in entries if entry["kind"] == kind]
+
+        in_view = of("presence")
+        return {
+            "light_changes": of("light"),
+            "in_view": in_view[-NIGHT_SUMMARY_NOTES:],
+            "times_in_view": len(in_view),
+            "notes": of("note")[-NIGHT_SUMMARY_NOTES:],
+            "zones_known": len(self.map.known()),
+        }
 
     def _outcome_text(self, outcome: Optional[Dict[str, Any]], step: Step) -> Tuple[str, bool]:
         if outcome is None:

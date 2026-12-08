@@ -38,7 +38,7 @@ motorizadas deberían funcionar también; mira la [guía de hardware](hardware.m
   de noche). Hacer la tuya es cuestión de minutos.
 - **Modo vivo: una mascota que te contesta.** Déjala en marcha: vive como mascota y, en
   cuanto le hablas, te responde en voz alta en más o menos un segundo con un modelo de voz
-  en tiempo real (Gemini Live, OpenAI Realtime o GPT-Live, xAI), asintiendo y piando mientras habla.
+  en tiempo real (Gemini Live, OpenAI Realtime o GPT-Live, xAI, ElevenLabs Agents), asintiendo y piando mientras habla.
   Cuando dejas de hablar vuelve a ser mascota, hasta la próxima.
 - **Una mente interior (opcional).** Con `live --mind`, un modelo con visión (tu plan de
   ChatGPT o un modelo local de Ollama) mira por la cámara cada pocos minutos y decide por
@@ -53,7 +53,7 @@ motorizadas deberían funcionar también; mira la [guía de hardware](hardware.m
   pica pared* y *Estatuas*.
 - **El cerebro que prefieras.** Deja que Claude Code, Codex o Claude Desktop usen la
   cámara como cuerpo mediante **MCP**, charla con un modelo local de **Ollama**, prueba
-  la **voz en tiempo real** de baja latencia (Gemini Live, OpenAI Realtime, GPT-Live, xAI) o
+  la **voz en tiempo real** de baja latencia (Gemini Live, OpenAI Realtime, GPT-Live, xAI, ElevenLabs Agents) o
   conecta un cerebro externo como [Aurvek](https://github.com/jordicor/Aurvek). Todo
   opcional.
 - **Una memoria que aprende, con permiso.** Guarda lo que le pidas y, de quien lo permite,
@@ -234,7 +234,7 @@ y probado con dispositivos simulados; queda pendiente la prueba real de cámara 
   segura (puede preguntar, y mientras tanto no cuenta nada personal); la misma cara dos veces
   (un espejo) cuenta una. Cualquier otra persona es una invitada, y si solo hay invitadas a la
   vista las conversaciones de ese sitio se quedan fuera. `people list` las muestra,
-  `people delete NOMBRE --yes` las borra; `"recognize_people": false` en un perfil de cámara,
+  `people delete NOMBRE --yes` las borra junto con lo que le dijeron a la mascota; `"recognize_people": false` en un perfil de cámara,
   o `OPTICNERVE_RECOGNIZE_PEOPLE=false` para todas, lo apaga.
 - Cada conversación empieza sabiendo la hora, su humor, lo último que vio su mente, lo que se
   habló en las últimas conversaciones (una conversación cortada por su límite de tiempo
@@ -266,8 +266,9 @@ y probado con dispositivos simulados; queda pendiente la prueba real de cámara 
   respuesta suena a un tercio del volumen.
 - `--keep-sounds` guarda una grabación corta de cada ruido fuerte (cuatro segundos antes y
   después, nunca durante una conversación con la mascota, aunque puede pillar voces de la
-  habitación) en `house/sounds/` durante siete días. Pregúntale
-  por la mañana si pasó algo por la noche y te los puede poner; desde la terminal,
+  habitación) en `house/sounds/` durante siete días (uno más antiguo se borra la próxima vez
+  que se lee alguno). Pregúntale por la mañana si pasó algo por la noche y te los puede poner,
+  solo a gente del sitio a la que reconoce y sin nadie más a la vista; desde la terminal,
   `heard list`, `heard play ID` y `heard clear --yes`.
 - Cada personalidad tiene su propia voz de tiempo real (Gemini: Kore para la guardiana), así
   que siempre suena igual; `OPTICNERVE_REALTIME_VOICE` o `--voice` eligen otra.
@@ -296,10 +297,11 @@ buscando a alguien y hablándole.
   silencio o sin nadie cerca, y muy poca charla por iniciativa propia. Las acciones pasan
   por el modo mascota con prioridad baja, así que se respeta su límite de movimientos y lo
   que percibe va primero.
-- De noche hace guardia en vez de dormir: en silencio, mirando despacio, y anota en el
-  diario cuándo cambia la luz (por ejemplo, cuando el amanecer devuelve el color a la
-  visión nocturna). La primera vez que hay alguien después de las horas de silencio, puede
-  contarle la noche en una frase.
+- Hace guardia en vez de dormir, también cuando la casa está vacía y se aburre: de noche en
+  silencio, mirando despacio, y anota en el diario cuándo cambia la luz (por ejemplo, cuando
+  el amanecer devuelve el color a la visión nocturna). La primera vez que hay alguien
+  después de las horas de silencio, puede contarle la noche en una frase: la luz, sus notas
+  y cuándo había alguien a la vista, desde que empezaron las horas de silencio.
 - Mira donde pasan cosas: el mapa guarda cuánto merece la pena vigilar cada sitio (una puerta
   o un sofá mucho, una pared lisa nada), y al techo solo mira justo después de un ruido.
 - Mapea la casa: `house scan`, o el `scan` de la propia mente, gira la cabeza por toda la

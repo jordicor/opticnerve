@@ -8,7 +8,7 @@ KI-Modelle können schon heute ein Bild ansehen und sich per Sprache unterhalten
 
 Sie läuft auf deinem Computer als Kommandozeilenwerkzeug und als MCP-Server. Sie ist kostenlos und Open Source unter der MIT-Lizenz, ohne eigenes Konto und ohne eigenen Cloud-Dienst. Die KI-Anbieter, die du einschaltest, nutzen deine eigenen Konten, und die Geräusche, Gesten, Spiele und das Haustierverhalten der Kamera funktionieren ganz ohne KI.
 
-**Status:** 0.2.0, eine frühe öffentliche Version. Befehle und die Python-API können sich noch ändern, deshalb legen die Produkte, die auf Opticnerve aufbauen, eine exakte Version fest.
+**Status:** 0.3.0, eine frühe öffentliche Version. Befehle und die Python-API können sich noch ändern, deshalb legen die Produkte, die auf Opticnerve aufbauen, eine exakte Version fest.
 
 ## Für wen es gedacht ist
 

@@ -10,6 +10,7 @@ from typing import Any
 from .. import paths, secret_store
 from ..config import load_camera_profiles
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..pin import PIN_SECRET
 from ..proc import print_json
 from ..secret_store import CAMERA_PASSWORD, SECRET_NAMES, STORES, profile_secret_name, read_secret_file
@@ -21,7 +22,7 @@ def entry_name(args: argparse.Namespace) -> str:
     secret_store.require_known(args.name)
     if args.name == PIN_SECRET:
         # Only its hash is kept, written by pin set; and removing it needs pin clear's confirmation.
-        raise ConfigError(f"{PIN_SECRET} is the owner's PIN: use opticnerve pin set, or pin clear --yes")
+        raise ConfigError(f"{PIN_SECRET} is the owner's PIN: use {cli_name()} pin set, or pin clear --yes")
     if not args.camera:
         return args.name
     if args.name != CAMERA_PASSWORD:

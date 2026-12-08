@@ -8,6 +8,7 @@ from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List
+from unittest.mock import patch
 
 import numpy as np
 
@@ -122,6 +123,8 @@ class FakeAudio:
 class ClipTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(temp_home({"OPTICNERVE_LANGUAGE": "es"}))
+        # The clips of these tests are this old, not older: a clip past its days is neither listed nor played.
+        self.now = self.enterContext(patch("opticnerve.pet.hearing.utc_now", return_value=NIGHT + timedelta(hours=1)))
         self.clips = SoundClips("")
 
     def keeper(self, audio: FakeAudio, allowed: bool = True):
@@ -173,8 +176,8 @@ class ClipTests(unittest.TestCase):
 
     def test_old_clips_go_and_the_store_lists_finds_and_clears(self):
         tone = b"\x01\x00" * 8000
-        self.clips.keep("loud_noise", tone, 8000, at=NIGHT - timedelta(days=KEEP_DAYS + 1), details={})
-        old_file = self.clips.folder / self.clips.entries()[0]["file"]
+        old = self.clips.keep("loud_noise", tone, 8000, at=NIGHT - timedelta(days=KEEP_DAYS + 1), details={})
+        old_file = self.clips.folder / old["file"]
         self.clips.keep("loud_noise", tone, 8000, at=NIGHT, details={"above_floor_db": 30.0})
         self.assertEqual([entry["id"] for entry in self.clips.entries()], ["20261119-031205"])
         self.assertFalse(old_file.exists())
@@ -187,9 +190,23 @@ class ClipTests(unittest.TestCase):
         self.assertEqual(self.clips.clear(), 1)
         self.assertEqual(self.clips.entries(), [])
 
+    def test_a_reader_hides_a_clip_past_its_days_and_only_expire_erases_it(self):
+        clip = self.clips.keep("loud_noise", b"\x01\x00" * 800, 8000, at=NIGHT, details={})
+        index = (self.clips.folder / SOUNDS_INDEX).read_bytes()
+        self.now.return_value = NIGHT + timedelta(days=KEEP_DAYS + 1)
+        self.assertEqual(self.clips.entries(), [])
+        with self.assertRaisesRegex(ConfigError, "heard list"):
+            self.clips.get(clip["id"])
+        self.assertEqual((self.clips.folder / SOUNDS_INDEX).read_bytes(), index, "a reader (heard list) never rewrites it")
+        self.assertTrue(self.clips.path(clip).exists())
+        self.clips.expire()
+        self.assertFalse(self.clips.path(clip).exists())
+        self.assertEqual((self.clips.folder / SOUNDS_INDEX).read_text(encoding="utf-8"), "")
+
     def test_two_noises_at_the_same_local_time_when_the_clocks_go_back_are_both_kept(self):
         summer = datetime(2026, 10, 25, 2, 12, 5, tzinfo=timezone(timedelta(hours=2)))
         winter = datetime(2026, 10, 25, 2, 12, 5, tzinfo=timezone(timedelta(hours=1)))
+        self.now.return_value = winter + timedelta(hours=1)
         for at in (summer, winter):
             self.clips.keep("loud_noise", b"\x01\x00" * 800, 8000, at=at, details={})
         entries = self.clips.entries()

@@ -22,6 +22,7 @@ import requests
 
 from .. import paths
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..proc import uv_sync_hint
 
 ISSUER = "https://auth.openai.com"
@@ -309,7 +310,7 @@ def access(expected=None):
         active = store.state["active"]
         account = store.state["accounts"].get(active, {})
         if not account.get("grant") or (expected and expected != active):
-            raise ConfigError("Select your ChatGPT account with 'opticnerve chatgpt login' before starting a turn.")
+            raise ConfigError(f"Select your ChatGPT account with '{cli_name()} chatgpt login' before starting a turn.")
         grant = account["grant"]
         if time.time() + 60 >= grant["expires_at"]:
             grant = token_grant(

@@ -725,6 +725,17 @@ class RedLightGameTests(unittest.TestCase):
         self.assertEqual(failures, [("cleanup", "PTZ failed")])
         self.assertEqual(len(world.events_named("replay")), 1, "the replay is still closed")
 
+    def test_a_second_ctrl_c_while_ending_still_closes_the_replay(self):
+        def interrupted() -> None:
+            raise KeyboardInterrupt
+
+        with temp_home():
+            game, _, world = self.build({})
+            game.cleanup = interrupted
+            with self.assertRaises(KeyboardInterrupt):
+                game.wind_down(None)
+        self.assertEqual(len(world.events_named("replay")), 1)
+
     def test_replay_is_saved_only_when_asked(self):
         hooks = {("observe", 1): lambda world: world.movers.add("left"), ("eliminated", 1): remove_player("left")}
         with temp_home():
@@ -1157,8 +1168,24 @@ class GamesCliTests(unittest.TestCase):
                     code, _, stderr = run_cli(["game", "statues", "--music-generate", "--video-latency", latency])
                     self.assertEqual(code, 2, stderr)
                     self.assertIn("--video-latency", stderr)
+            # Paid music without its key fails before the camera is reserved.
+            code, _, stderr = run_cli(["game", "statues", "--music-generate", "--video-latency", "0"])
+            self.assertEqual(code, 2, stderr)
+            self.assertIn("ELEVENLABS_API_KEY", stderr)
             generated.assert_not_called()
             body_class.assert_not_called()
+
+    def test_generated_music_waits_for_the_camera(self):
+        with (
+            temp_home({"ELEVENLABS_API_KEY": "fixture-key"}),
+            patch("opticnerve.commands.games.build_detector", return_value=FixedDetector()),
+            patch("opticnerve.commands.games.body_lease", side_effect=RuntimeError("the camera is busy")),
+            patch("opticnerve.commands.games.generated_music") as generated,
+        ):
+            code, _, stderr = run_cli(["game", "statues", "--music-generate", "--video-latency", "0"])
+        self.assertEqual(code, 1, stderr)
+        self.assertIn("busy", stderr)
+        generated.assert_not_called()
 
     def test_live_game_counts_in_memory(self):
         from opticnerve.commands import games as games_command

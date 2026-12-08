@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..memory import MAX_FACT_CHARS
 from ..realtime import ToolSpec
 from ..realtime.tools import TOOL_ERRORS, VIEW_MOVES, VISION_GUIDANCE, ToolOutcome
@@ -101,7 +102,7 @@ COMPANION_MEMORY_GUIDANCE = (
     "Your memory here holds facts about this outdoor companion place and the work done in it (a plan, a location, "
     "a script). Keep one with remember only when the user asks you to keep it, never what you see in images. "
     "You do not recognize who is speaking, so you cannot keep facts about a person or about yourself, and you "
-    "cannot forget facts: the owner can delete one on the server with opticnerve memory forget."
+    f"cannot forget facts: the owner can delete one on the server with {cli_name()} memory forget."
 )
 PLACE_REMEMBER = ToolSpec(
     "remember",

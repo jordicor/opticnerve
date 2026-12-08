@@ -38,6 +38,7 @@ from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tupl
 from .ai_json import parse_ai_json
 from .config import Config, parse_instant
 from .errors import ConfigError
+from .launcher import cli_name
 from .store import connect, exists, place_path, wipe_wal, write
 
 TURN_CHARS = 600
@@ -78,7 +79,7 @@ def _clean(text: Any, limit: int) -> str:
 
 
 def _invalid(path: Path, reason: str) -> ConfigError:
-    return ConfigError(f"Invalid conversation memory in {path}: {reason}. Fix it or run 'opticnerve talk clear --yes'.")
+    return ConfigError(f"Invalid conversation memory in {path}: {reason}. Fix it or run '{cli_name()} talk clear --yes'.")
 
 
 def empty_state() -> Dict[str, Any]:
@@ -288,17 +289,25 @@ class TalkMemory:
             wipe_wal(db)
         return removed
 
-    def forget_speaker(self, person_id: str) -> None:
-        """After 'people delete': their lines stay the place's, no longer tied to them, and a summary that
-        holds them goes."""
+    def forget_speaker(self, person_id: str) -> int:
+        """After 'people delete': the lines of the conversations the pet had with them go (only they and the owner
+        could hear them; untied, they would become the whole place's), and a summary that may hold them too.
+        Returns how many lines went."""
         if not exists(self.path):
-            return
-        with connect(self.path) as db, write(db):
-            db.execute("UPDATE lines SET speaker = NULL, learn = 0 WHERE speaker = ?", (person_id,))
-            state = self._state(db)
-            if person_id in state["speakers"]:
-                _forget_summary(state)
-                self._save_state(db, state)
+            return 0
+        with connect(self.path) as db:
+            with write(db):
+                first = db.execute("SELECT MIN(seq) FROM lines WHERE speaker = ?", (person_id,)).fetchone()[0]
+                removed = db.execute("DELETE FROM lines WHERE speaker = ?", (person_id,)).rowcount
+                state = self._state(db)
+                if person_id in state["speakers"] or (first is not None and first <= state["consolidated_through"]):
+                    _forget_summary(state)
+                    self._save_state(db, state)
+                elif removed:
+                    state["revision"] += 1  # a summary being made may still hold them
+                    self._save_state(db, state)
+            wipe_wal(db)
+        return removed
 
     # --- reading -------------------------------------------------------------------------
 
@@ -309,6 +318,26 @@ class TalkMemory:
             state = self._state(db)
             rows = db.execute("SELECT * FROM (SELECT * FROM lines ORDER BY seq DESC LIMIT ?) ORDER BY seq", (limit,)).fetchall()
         return state, [_line(row) for row in rows]
+
+    def panel_days(self, person_id: str, owner: bool) -> set[str]:
+        if not exists(self.path):
+            return set()
+        with connect(self.path) as db:
+            return {
+                row[0]
+                for row in db.execute("SELECT DISTINCT substr(at, 1, 10) FROM lines WHERE ? OR speaker = ?", (owner, person_id))
+            }
+
+    def panel_lines(self, person_id: str, owner: bool, day: str) -> List[Dict[str, Any]]:
+        """Only lines the paired viewer participated in, or all lines for the owner."""
+        if not exists(self.path):
+            return []
+        with connect(self.path) as db:
+            rows = db.execute(
+                "SELECT at, text, camera FROM lines WHERE (? OR speaker = ?) AND substr(at, 1, 10) = ? ORDER BY seq",
+                (owner, person_id, day),
+            )
+            return [dict(row) for row in rows]
 
     def snapshot(self, turns: int = CONTEXT_LINES) -> Dict[str, Any]:
         state, lines = self._read(turns)

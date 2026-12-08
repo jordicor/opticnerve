@@ -486,6 +486,8 @@ def server_instructions(body: CameraBody) -> str:
         "The persona card (personality prompt and phrases) and the emotion and gesture catalogs are in the resources "
         "tapo://persona, tapo://emotions and tapo://gestures.",
     ]
+    if body.config.product_instructions:
+        lines.append(body.config.product_instructions)
     if body.dry_run:
         lines.append(
             "DRY RUN: physical tools, remember and forget only report what they would do; "
@@ -792,9 +794,10 @@ def serve_stdio(config: Config, dry_run: bool) -> None:
         body.close()
 
 
-def server_launch_command(global_args: Sequence[str], dry_run: bool) -> List[str]:
-    """Launch the installed bridge with the interpreter and extras that generated this entry."""
-    return [sys.executable, "-m", "opticnerve", *global_args, "mcp", *(["--dry-run"] if dry_run else [])]
+def server_launch_command(global_args: Sequence[str], dry_run: bool, module: str = "opticnerve") -> List[str]:
+    """Launch the installed bridge with the interpreter and extras that generated this entry; ``module`` is the
+    product's package when a product made it (its profile, persona and instructions come with it)."""
+    return [sys.executable, "-m", module, *global_args, "mcp", *(["--dry-run"] if dry_run else [])]
 
 
 def shell_join(args: Sequence[str]) -> str:

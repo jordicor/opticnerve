@@ -14,6 +14,7 @@ import requests
 
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..security import mask_secret
 
 MIND_BRAINS = ("chatgpt", "ollama", "openai")
@@ -43,7 +44,7 @@ class ChatGPTMind:
         entry = next((m for m in auth.models(token) if m["slug"] == wanted), None)
         if entry is None:
             raise ConfigError(
-                f"{wanted} is not available for your ChatGPT plan. Run 'opticnerve chatgpt models' for available IDs."
+                f"{wanted} is not available for your ChatGPT plan. Run '{cli_name()} chatgpt models' for available IDs."
             )
         modalities = entry.get("input_modalities")
         if isinstance(modalities, list) and "image" not in modalities:

@@ -47,7 +47,7 @@ implemented features from completed hardware tests.
   around, sober when nobody is, silent at night). Make your own in minutes.
 - **Live mode: a pet that talks back.** Leave it running: it lives as a pet and, the
   moment you speak to it, answers out loud in about a second through a realtime voice
-  model (Gemini Live, OpenAI Realtime or GPT-Live, xAI), nodding and chirping while it talks.
+  model (Gemini Live, OpenAI Realtime or GPT-Live, xAI, ElevenLabs Agents), nodding and chirping while it talks.
   When you stop talking it goes back to being a pet, until the next time.
 - **An inner mind (optional).** With `live --mind`, a vision model (your ChatGPT plan or
   a local Ollama model) looks through the camera every few minutes and decides what the
@@ -61,7 +61,7 @@ implemented features from completed hardware tests.
   ("Un, dos, tres, pica pared") and *Statues*.
 - **Any brain you like.** Let Claude Code, Codex or Claude Desktop use the camera
   as their body through **MCP**, chat with a local **Ollama** model, try low-latency
-  **realtime voice** (Gemini Live, OpenAI Realtime, GPT-Live, xAI), or plug in an external
+  **realtime voice** (Gemini Live, OpenAI Realtime, GPT-Live, xAI, ElevenLabs Agents), or plug in an external
   brain such as [Aurvek](https://github.com/jordicor/Aurvek). All optional.
 - **A memory that learns, with consent.** It keeps what you ask it to and, for the people
   who allow it, learns from conversations: about each person, each place and itself, as
@@ -231,7 +231,7 @@ its real camera/audio performance is still awaiting an attended trial.
   of anyone else enrolled (a parent and a child), "maybe" when the pet is not sure (it may
   ask, and tells nothing personal meanwhile); the same face twice (a mirror) counts once.
   Anyone else is a guest, and with only guests in view the conversations of the place stay
-  out of it. `people list` shows them, `people delete NAME --yes` erases them;
+  out of it. `people list` shows them, `people delete NAME --yes` erases them with what they said to the pet;
   `"recognize_people": false` in a camera profile, or `OPTICNERVE_RECOGNIZE_PEOPLE=false` for every
   camera, turns it off.
 - Each conversation starts knowing the time, its mood, what its mind saw lately, what was
@@ -263,8 +263,9 @@ its real camera/audio performance is still awaiting an attended trial.
   reply plays at about a third of the volume.
 - `--keep-sounds` keeps a short recording of every loud noise (four seconds before and after,
   never during a conversation with the pet, though it can catch voices in the room) in
-  `house/sounds/` for seven days. Ask it in the morning
-  whether anything happened at night and it can play them; from the terminal, `heard list`,
+  `house/sounds/` for seven days (an older one is erased the next time any is read). Ask it in
+  the morning whether anything happened at night and it can play them, only to people of the
+  place it recognizes with nobody else in view; from the terminal, `heard list`,
   `heard play ID` and `heard clear --yes`.
 - Each persona has its own realtime voice (Gemini: Kore for the guardian), so it always
   sounds the same; `OPTICNERVE_REALTIME_VOICE` or `--voice` picks another.
@@ -292,9 +293,11 @@ for someone and talking to them.
   and sounds, positions within the head's range, no sound or voice in quiet hours or with
   nobody around, rare proactive speech. Actions run through pet mode at low priority, so
   its motion budget still applies and anything it senses comes first.
-- At night it keeps watch instead of sleeping: silent, slow looks, a diary note when the
-  light changes (for example when dawn turns night vision back to color). The first time
-  someone is around after quiet hours, it may tell them about the night in one sentence.
+- It keeps watch instead of sleeping, even when the house is empty and it gets bored: at
+  night silent, slow looks, a diary note when the light changes (for example when dawn
+  turns night vision back to color). The first time someone is around after quiet hours,
+  it may tell them about the night in one sentence: the light, its notes and when someone
+  was in view, from the start of quiet hours on.
 - It looks where things happen: the map keeps how worth watching each spot is (a door or a
   sofa a lot, a bare wall nothing). Full mapping also visits the ceiling and floor.
 - It maps the house: `house scan`, or the mind's own `scan`, turns the head around the room

@@ -294,6 +294,7 @@ class SceneTests(unittest.TestCase):
                     stats={"images_sent": 0},
                     provider=SimpleNamespace(discard_pending_images=lambda: 0),
                     _log=lambda message: None,
+                    _close_eyes=None,  # A companion has no home panel to put in privacy.
                 )
                 return await RealtimeSession._vision_settings(
                     session, RealtimeEvent(kind="tool_call", args={"action": "disable"})

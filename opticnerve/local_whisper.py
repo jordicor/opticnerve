@@ -12,6 +12,7 @@ from threading import Lock
 from typing import Any
 
 from .errors import ConfigError
+from .launcher import cli_name
 from .proc import uv_sync_hint
 
 # Approximate download sizes for the multilingual CTranslate2 repositories, including the tokenizer.
@@ -172,7 +173,7 @@ def load_model(profile: WhisperProfile, *, local_files_only: bool) -> Any:
         hint = " Check your CUDA 12/cuDNN 9 libraries." if profile.device == "cuda" else ""
         raise RuntimeError(
             f"Could not load Whisper {profile.model} on {profile.device} ({profile.compute_type}): {exc}. "
-            f"Run 'opticnerve setup --hearing' to check the model or choose CPU.{hint}"
+            f"Run '{cli_name()} setup --hearing' to check the model or choose CPU.{hint}"
         ) from exc
 
 

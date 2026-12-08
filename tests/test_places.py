@@ -79,7 +79,11 @@ class VisionMarkTests(unittest.TestCase):
 class OtherPlacesTests(unittest.TestCase):
     def test_the_other_places_are_named_from_the_profiles_and_a_camera_switched_off_is_never_reached(self):
         with temp_home(CAMERA_ENV) as home:
-            write_cameras(home, {**CAMERAS, "shield": {**CAMERAS["shield"], "reachable": False}, "salon": {"place": "home"}})
+            pocket = {"model": "pocket3", "place": "rodaje"}  # it films wherever it goes: no camera of a place
+            write_cameras(
+                home,
+                {**CAMERAS, "shield": {**CAMERAS["shield"], "reachable": False}, "salon": {"place": "home"}, "pocket": pocket},
+            )
             self.assertEqual(other_places("home"), {"oficina": (("oficina", "oficina"),)})
             self.assertEqual(other_places("oficina"), {"home": (("", "home"), ("salon", "salon"))}, "the camera of the .env too")
             self.assertFalse(Config.load("shield").reachable)
@@ -227,6 +231,18 @@ class LookAtPlaceTests(unittest.TestCase):
             self.assertEqual(len(turns), 1)
             with self.assertRaisesRegex(ConfigError, "within \\[-1, 1\\]"):
                 elsewhere.look("shield", turn=(2.0, 0.0))
+
+    def test_a_head_that_fails_to_turn_still_shows_its_picture_without_the_camera_password(self):
+        with temp_home(CAMERA_ENV) as home:
+            write_cameras(home, CAMERAS)
+
+            def turn(config: Config, pan: float, tilt: float) -> Tuple[float, float]:
+                raise RuntimeError(f"The head did not turn: fault for {config.camera_password}")
+
+            _, result = Elsewhere("home", grab=FakeGrabs(), turn=turn).look("shield", turn=(0.5, 0.0))
+            tile = result["cameras"][0]
+            self.assertEqual(tile["turned"], {"to": [0.5, 0.0], "done": False, "why": "The head did not turn: fault for ***"})
+            self.assertTrue(tile["picture"])
 
 
 class OnvifDeadlineTests(unittest.TestCase):

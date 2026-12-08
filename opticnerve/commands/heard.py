@@ -7,6 +7,7 @@ from typing import Any
 
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..pet.hearing import KEEP_DAYS, SoundClips
 from ..proc import print_json
 from .common import add_speaker_stream_arg, command
@@ -19,7 +20,7 @@ def cmd_heard_list(config: Config, args: argparse.Namespace) -> None:
         print_json({"path": str(clips.folder), "sounds": entries})
         return
     if not entries:
-        print("No recordings: run 'opticnerve live --keep-sounds' and the pet keeps its loud noises.")
+        print(f"No recordings: run '{cli_name()} live --keep-sounds' and the pet keeps its loud noises.")
     for entry in entries:
         print(
             f"{entry['id']}  {entry['at'][:19].replace('T', ' ')}  {entry['seconds']:4.1f} s  "
@@ -40,7 +41,7 @@ def cmd_heard_play(config: Config, args: argparse.Namespace) -> None:
 
 def cmd_heard_clear(config: Config, args: argparse.Namespace) -> None:
     if not args.yes:
-        raise ConfigError("heard clear erases every kept recording; confirm with: opticnerve heard clear --yes")
+        raise ConfigError(f"heard clear erases every kept recording; confirm with: {cli_name()} heard clear --yes")
     from ..body import body_lease
 
     with body_lease(config):

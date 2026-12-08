@@ -11,6 +11,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from ..config import Config, camera_places
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..memory import drop_person
 from ..people import (
     LEARN,
@@ -160,7 +161,7 @@ def cmd_people_add(config: Config, args: argparse.Namespace) -> None:
         if args.name.strip().lower() in {person.name.lower() for person in load_people()}:
             raise ConfigError(
                 f"{args.name!r} is already enrolled; to add another look (night vision, glasses): "
-                f"opticnerve people add {args.name!r} --again"
+                f"{cli_name()} people add {args.name!r} --again"
             )
     detector = FaceDetector(model_path("face-yunet"))
     embedder = FaceEmbedder(model_path("face-arcface"))
@@ -201,7 +202,7 @@ def cmd_people_list(args: argparse.Namespace) -> None:
         print_json({"path": str(people_dir()), "people": people})
         return
     if not people:
-        print("Nobody enrolled: the pet recognizes nobody. Enroll with: opticnerve people add NAME")
+        print(f"Nobody enrolled: the pet recognizes nobody. Enroll with: {cli_name()} people add NAME")
     for person in people:
         places = "every place" if person["places"] == "all" else ", ".join(person["places"])
         print(
@@ -221,9 +222,9 @@ def cmd_people_delete(args: argparse.Namespace) -> None:
             f"people delete erases {args.name!r}, their face templates and what the pet knows about them; confirm with --yes"
         )
     if not (people_dir() / person_id(args.name)).is_dir():
-        raise ConfigError(f"Nobody called {args.name!r} is enrolled; see: opticnerve people list")
-    # First what they said becomes the place's, no longer tied to them: if this stops halfway, the same
-    # command finishes it.
+        raise ConfigError(f"Nobody called {args.name!r} is enrolled; see: {cli_name()} people list")
+    # First what they said to the pet goes and nothing kept elsewhere points at them: if this stops halfway, the
+    # same command finishes it.
     drop_person(person_id(args.name))
     print_json({"deleted": args.name, "folder": str(delete_person(args.name))})
 

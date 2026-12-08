@@ -11,9 +11,10 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .config import Config, ensure_output_dir
 from .errors import ConfigError
+from .launcher import cli_name
 from .media import snapshot
 from .proc import now_stamp, uv_sync_hint
-from .security import sanitize
+from .security import mask_secret, sanitize
 
 DIRECTIONS: Dict[str, Tuple[float, float]] = {
     "left": (-1.0, 0.0),
@@ -50,6 +51,10 @@ LOOK_AT_MIN_SECONDS = 1.2
 
 class MoveInterrupted(RuntimeError):
     """A move or gesture was cut short because PtzSession.stop() was called meanwhile."""
+
+
+class HeadMoving(RuntimeError):
+    """The camera cannot save this position while its head is turning."""
 
 
 def run_to_completion(call: Callable[[], Any], timeout: float, what: str) -> None:
@@ -308,10 +313,12 @@ class PtzSession:
         try:
             run_to_completion(send, STOP_TIMEOUT_SECONDS, "PTZ Stop")
         except Exception as exc:
+            # The ONVIF error may quote the request with its credentials; it reaches logs and voice providers.
+            detail = mask_secret(f"{type(exc).__name__}: {exc}", self.config.secret_values())
             raise RuntimeError(
-                f"PTZ Stop failed ({type(exc).__name__}: {exc}); the head may keep moving until its mechanical end. "
-                "Check the network and run: opticnerve stop"
-            ) from exc
+                f"PTZ Stop failed ({detail}); the head may keep moving until its mechanical end. "
+                f"Check the network and run: {cli_name()} stop"
+            ) from None
 
     def stop_token(self) -> int:
         """Marks the start of a sequence: stop() calls after this cancel moves and pauses given the token."""
@@ -435,13 +442,34 @@ class PtzSession:
             )
         return result
 
+    def save_preset(self, name: str) -> str:
+        with self._lock, self._send_lock:
+            self._connect_locked()
+            # GotoPreset can finish its request while the motor is still turning.
+            status = self._ptz.GetStatus(self._request("GetStatus"))
+            if getattr(getattr(status, "MoveStatus", None), "PanTilt", None) == "MOVING":
+                raise HeadMoving("The head is moving.")
+            request = self._request("SetPreset")
+            request.PresetName = name
+            token = self._ptz.SetPreset(request)
+            if not isinstance(token, str) or not token.strip():
+                raise RuntimeError("The camera did not return a preset token.")
+            return token
+
+    def remove_preset(self, token: str) -> None:
+        with self._lock, self._send_lock:
+            self._connect_locked()
+            request = self._request("RemovePreset")
+            request.PresetToken = token
+            self._ptz.RemovePreset(request)
+
     def goto_preset(self, preset_name_or_token: str) -> str:
         needle = preset_name_or_token.strip().lower()
         with self._lock:
-            selected = next(
-                (preset for preset in self.presets() if needle in {preset["token"].lower(), preset["name"].lower()}),
-                None,
-            )
+            presets = self.presets()
+            selected = next((p for p in presets if p["token"] == preset_name_or_token), None)
+            if selected is None:
+                selected = next((p for p in presets if needle in {p["token"].lower(), p["name"].lower()}), None)
             if selected is None:
                 raise ConfigError(f"Preset not found: {preset_name_or_token}")
             with self._send_lock:

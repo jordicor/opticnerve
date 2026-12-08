@@ -184,11 +184,16 @@ def validate_video_latency(seconds: float) -> float:
     return seconds
 
 
-def generated_music(config: Config, prompt: str, seconds: float, seed: Optional[int]) -> Path:
-    """An ElevenLabs Music track for the dance, cached by prompt, length and seed."""
+def check_music_request(config: Config, prompt: str) -> None:
+    """What generated_music needs, checked before the camera is reserved for the game."""
     config.require_elevenlabs_key()
     if not prompt.strip():
         raise ConfigError("--music-prompt must be non-empty")
+
+
+def generated_music(config: Config, prompt: str, seconds: float, seed: Optional[int]) -> Path:
+    """An ElevenLabs Music track for the dance, cached by prompt, length and seed."""
+    check_music_request(config, prompt)
     folder = games_dir() / "music"
     folder.mkdir(parents=True, exist_ok=True)
     payload = f"{prompt.strip()}|{seconds}|{seed}|{config.elevenlabs_music_model_id}|{config.elevenlabs_music_output_format}"

@@ -117,15 +117,27 @@ class WebSocketAdapter(EventStream):
             raise RuntimeError(f"Could not connect to {self.description}: {mask_secret(str(exc)) or type(exc).__name__}") from exc
 
     async def _send_json(self, message: Dict[str, Any]) -> None:
-        """Send once the session is set up; waits while resume() replaces the socket."""
+        """Send once the session is set up; waits while resume() replaces the socket, and sends on the new one what
+        the old one closed under (resume clears ready before it closes it, then puts another in its place)."""
+        from websockets.exceptions import ConnectionClosed
+
         if self._ready is None:
             raise RuntimeError(f"{self.description} is not connected")
-        if not self._ready.is_set():
+        while True:
+            if not self._ready.is_set():
+                try:
+                    await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT_SECONDS)
+                except TimeoutError as exc:
+                    raise RuntimeError(f"{self.description} did not come back within {CONNECT_TIMEOUT_SECONDS:g}s") from exc
+            ws = self._ws
+            if ws is None:
+                raise RuntimeError(f"{self.description} is not connected")
             try:
-                await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT_SECONDS)
-            except TimeoutError as exc:
-                raise RuntimeError(f"{self.description} did not come back within {CONNECT_TIMEOUT_SECONDS:g}s") from exc
-        await self._send_raw(message)
+                await ws.send(json.dumps(message))
+                return
+            except ConnectionClosed as exc:
+                if ws is self._ws and self._ready.is_set():
+                    raise RuntimeError(f"{self.description} closed the connection ({_close_detail(exc)})") from exc
 
     async def _send_raw(self, message: Dict[str, Any]) -> None:
         """Send now (handshake messages, before the session is ready)."""

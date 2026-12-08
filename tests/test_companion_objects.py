@@ -143,7 +143,9 @@ class ObjectSelectionTests(unittest.TestCase):
     def test_user_preferences_are_independent_and_explicit(self):
         for headset in (True, False):
             for confirm in (True, False):
-                policy = VoiceCommandPolicy.read({"require_headset": headset, "require_confirmation": confirm, "authorization_seconds": 0})
+                policy = VoiceCommandPolicy.read(
+                    {"require_headset": headset, "require_confirmation": confirm, "authorization_seconds": 0}
+                )
                 self.assertEqual((policy.require_headset, policy.require_confirmation), (headset, confirm))
         for invalid in (None, {}, {"require_headset": True, "require_confirmation": 1}):
             with self.assertRaises(ConfigError):

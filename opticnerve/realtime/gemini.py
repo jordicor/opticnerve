@@ -259,9 +259,10 @@ class GeminiLive(WebSocketAdapter):
                 self._emit(event)
         if history:
             await self._send_raw({"clientContent": {"turns": list(history), "turnComplete": True}})
-        self._start_reader()
         if self.manual_activity and self._activity_active:
-            await self.send_activity(True)
+            # Before the sends waiting for the new socket: their audio belongs to that speech.
+            await self._send_raw({"realtimeInput": {"activityStart": {}}})
+        self._start_reader()
 
     async def send_activity(self, active: bool) -> None:
         if not self.manual_activity:

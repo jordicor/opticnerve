@@ -32,6 +32,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+panel = ["cryptography>=42,<51", "qrcode>=7.4.2,<9"]
 chatgpt = ["PyJWT[crypto]>=2.10,<3", "filelock>=3.13,<5", "pywin32>=306; sys_platform == 'win32'"]
 # OPTICNERVE_SECRET_STORE=keyring: passwords in Windows Credential Manager, macOS Keychain or a Linux desktop keyring.
 keyring = ["keyring>=25,<26"]

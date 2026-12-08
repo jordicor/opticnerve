@@ -30,6 +30,7 @@ from . import paths
 from .body import AudioStream, FrameStream, require_numpy
 from .config import Config
 from .errors import ConfigError
+from .launcher import cli_name
 from .media import snapshot
 from .ptz import PtzSession
 from .security import mask_secret
@@ -100,9 +101,9 @@ def load_echo_calibration(camera: str) -> Optional[EchoCalibration]:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
-        raise ConfigError(f"Invalid JSON in {path}: {exc}. Run 'opticnerve probe-echo' again") from exc
+        raise ConfigError(f"Invalid JSON in {path}: {exc}. Run '{cli_name()} probe-echo' again") from exc
     if not isinstance(raw, dict) or raw.get("version") != ECHO_VERSION:
-        raise ConfigError(f"Unsupported echo calibration {path}. Run 'opticnerve probe-echo' again")
+        raise ConfigError(f"Unsupported echo calibration {path}. Run '{cli_name()} probe-echo' again")
     try:
         calibration = EchoCalibration(
             latency_seconds=float(raw["latency_seconds"]),
@@ -113,9 +114,9 @@ def load_echo_calibration(camera: str) -> Optional[EchoCalibration]:
             source=str(raw["source"]),
         )
     except (KeyError, TypeError, ValueError) as exc:
-        raise ConfigError(f"Incomplete echo calibration {path} ({exc}). Run 'opticnerve probe-echo' again") from exc
+        raise ConfigError(f"Incomplete echo calibration {path} ({exc}). Run '{cli_name()} probe-echo' again") from exc
     if not (0.0 <= calibration.latency_seconds <= MAX_ECHO_LATENCY_SECONDS and calibration.echo_gain >= 0.0):
-        raise ConfigError(f"Implausible echo calibration in {path}. Run 'opticnerve probe-echo' again")
+        raise ConfigError(f"Implausible echo calibration in {path}. Run '{cli_name()} probe-echo' again")
     return calibration
 
 
@@ -287,7 +288,7 @@ def echo_probe(
     if result["correlation"] < MIN_ECHO_CORRELATION:
         raise RuntimeError(
             f"The sweep was not found clearly in the camera microphone (correlation {result['correlation']:.2f} < "
-            f"{MIN_ECHO_CORRELATION}). Check that the speaker plays ('opticnerve sound hello') and that the room is quiet"
+            f"{MIN_ECHO_CORRELATION}). Check that the speaker plays ('{cli_name()} sound hello') and that the room is quiet"
         )
     calibration = EchoCalibration(
         latency_seconds=result["latency_seconds"],

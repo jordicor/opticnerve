@@ -79,9 +79,9 @@ DECODE_TIMEOUT_SECONDS = 30
 BUDGET_POLL_SECONDS = 60.0
 # The conversation replaces the pet's own reaction to a voice.
 CONVERSATION_TRIGGERS = ("voice_activity",)
-# With the inner mind on, the pet keeps watch through the night (silent, slow looks) instead of going to sleep;
-# daytime naps out of boredom stay.
-NIGHT_SLEEP_RULES = ("sleep-quiet-hours", "sleep-dark", "sleep-tired")
+# With the inner mind on, the pet keeps watch (silent, slow looks at night) instead of going to sleep: the mind
+# does not look while the pet sleeps, and an empty house, when watching matters most, is when it gets bored.
+WATCH_SLEEP_RULES = ("sleep-quiet-hours", "sleep-dark", "sleep-tired", "sleep-bored")
 
 # Someone "looks at the pet" when a face check this recent found a frontal face.
 LOOKING_SECONDS = 1.0
@@ -142,11 +142,18 @@ def _matches_name(word: str, target: str) -> bool:
 
 
 def name_mentioned(text: str, name: str) -> bool:
-    """Whether ``text`` says ``name``; one letter off still counts for names of 4 letters or more (Mochi, Mochy)."""
-    target = "".join(plain_words(name))
+    """Whether ``text`` says ``name``; one letter off still counts for names of 4 letters or more (Mochi, Mochy).
+    A name of several words counts said as those words in a row, or as one word (Little Bot, Littlebot)."""
+    name_words = plain_words(name)
+    target = "".join(name_words)
     if not target:
         return False
-    return any(_matches_name(word, target) for word in plain_words(text))
+    words = plain_words(text)
+    return any(
+        _matches_name("".join(words[start : start + size]), target)
+        for size in {1, len(name_words)}
+        for start in range(len(words) - size + 1)
+    )
 
 
 def after_initial_name(text: str, name: str) -> str | None:
@@ -257,6 +264,7 @@ class GazeKeeper:
         self._stepping = threading.Lock()
         self._stop = threading.Event()
         self._gestures = False
+        self.may_follow: Callable[[], bool] = lambda: True
         self._partner: Optional[Tuple[float, float]] = None
         self._partner_seen = -math.inf
         self._velocity = (0.0, 0.0)
@@ -312,6 +320,7 @@ class GazeKeeper:
                 self._glance = True
             elif name == "find_person":
                 self._staying = False
+                self._glance = False  # no way back to a former partner: it follows whom it found at once
                 self._partner = None  # whoever it found and faces now
 
     @contextmanager
@@ -358,7 +367,7 @@ class GazeKeeper:
             with self._lock:
                 self._glance = False
                 partner = self._partner
-            if partner is not None:
+            if partner is not None and self.may_follow():
                 if self._turn_sound is not None:
                     self._turn_sound()
                 self._body.look_at(partner[0], partner[1], GAZE_SPEED)
@@ -377,7 +386,10 @@ class GazeKeeper:
             if sighting.at > self._last_sighting:
                 self._last_sighting = sighting.at
                 if sighting.faces:
-                    self._follow(sighting)
+                    if self.may_follow():
+                        self._follow(sighting)
+                    else:
+                        self._partner = None
             # A fresh empty frame can bridge a short profile loss, but a stalled stream cannot.
             if self._partner is None or now - self._partner_seen > GAZE_COAST_SECONDS:
                 return
@@ -769,11 +781,11 @@ class SharedVoice:
 def live_rules(rules: RuleSet, keep_watch: bool = False) -> Tuple[RuleSet, Tuple[str, ...]]:
     """The pet's rules without the ones a conversation replaces (its "I hear you" reactions), and their names.
 
-    keep_watch (the inner mind is on) also leaves out the rules that send the pet to sleep at night."""
+    keep_watch (the inner mind is on) also leaves out the rules that send the pet to sleep."""
     replaced = tuple(
         rule.name
         for rule in rules.rules
-        if any(trigger in CONVERSATION_TRIGGERS for trigger in rule.on) or (keep_watch and rule.name in NIGHT_SLEEP_RULES)
+        if any(trigger in CONVERSATION_TRIGGERS for trigger in rule.on) or (keep_watch and rule.name in WATCH_SLEEP_RULES)
     )
     kept = dataclasses.replace(
         rules,
@@ -785,6 +797,25 @@ def live_rules(rules: RuleSet, keep_watch: bool = False) -> Tuple[RuleSet, Tuple
 
 # How often a running 'live' looks whether it is time for the memory to sleep.
 SLEEP_CHECK_SECONDS = 600.0
+
+
+def kept_as(config: Config, audiences: Sequence[memory.Audience]) -> Optional[Tuple[Optional[str], bool]]:
+    """Whose lines a conversation keeps and whether the pet may learn from them, from everyone it was with
+    (RealtimeSession.audiences, sampled at every line said) on a picture (a turning head tells nobody): the one
+    enrolled person it was with alone at some point (also when they were found after it opened), learning only
+    when nobody else was in view meanwhile; the place's (None) when it never was with one person alone; None
+    (not kept) when it was with two different people alone in turn, or with someone who left the pet's people
+    before it ended (forget_speaker already took their lines)."""
+    looked = [audience for audience in audiences if audience.looked]
+    alone = {audience.speaker.id: audience for audience in looked if audience.speaker is not None}
+    if len(alone) != 1 or any(not memory.enrolled(person) for person in alone):
+        return (None, False) if not alone else None
+    person, audience = next(iter(alone.items()))
+    undisturbed = all(
+        (other.speaker is not None and other.speaker.id == person) or not (other.known or other.guests or other.unclear)
+        for other in looked
+    )
+    return person, undisturbed and memory.learns(config, audience)
 
 
 def print_record(log: Log, record_type: str, **fields: Any) -> None:
@@ -808,6 +839,8 @@ class MemorySleeper:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="tapo-live-memory-sleep", daemon=True)
         self.nights = 0
+        # A failed sleep whose claim could not be released yet (its store was locked): released first next look.
+        self._unreleased: Optional[Tuple[str, str]] = None
 
     def start(self) -> None:
         self._thread.start()
@@ -822,12 +855,21 @@ class MemorySleeper:
 
     def check(self) -> float:
         """Sleep now if it is time and nobody of this place did tonight; the seconds until the next window."""
+        if self._unreleased is not None:
+            memory.release_night(self.config.place, *self._unreleased)
+            self._unreleased = None
         inside, night, until = memory.night_of(self.config.now(), self.config.quiet_hours)
         kind = "slept_on" if self._brain is not None else "capped_on"
         if not inside or not memory.claim_night(self.config.place, night, kind):
             return until
         started = time.monotonic()
-        result = memory.sleep(self.config.place, self._brain, self._language)
+        try:
+            result = memory.sleep(self.config.place, self._brain, self._language)
+        except BaseException:
+            self._unreleased = (night, kind)
+            memory.release_night(self.config.place, night, kind)
+            self._unreleased = None
+            raise
         self.nights += 1
         print_record(
             self._log,
@@ -879,6 +921,9 @@ class ConversationLoop:
         consolidating: Optional[threading.Lock] = None,
         seat: Any = None,
         post: Optional[Callable[[Optional[Tuple[float, float]]], None]] = None,
+        mode: Optional[Callable[[], str]] = None,
+        voice_allowed: Callable[[], bool] = lambda: True,
+        hands: Optional[threading.Lock] = None,
     ):
         """``talk`` (a TalkMemory) keeps what each conversation said; ``consolidate`` (blocking) then
         folds it into the summary and topic, in a worker thread, one at a time (``consolidating``: the lock
@@ -888,6 +933,9 @@ class ConversationLoop:
         self.config = config
         self._gaze = gaze
         self._post = post
+        self._mode = mode
+        self._allowed = voice_allowed
+        self._hands = hands or threading.Lock()
         self._talk = talk
         self._consolidate = consolidate
         self._consolidating = consolidating or threading.Lock()
@@ -916,10 +964,16 @@ class ConversationLoop:
 
     def stop(self) -> None:
         self._stop.set()
+        self.end_current()
+
+    def end_current(self, game=None, *, unless_named: bool = False) -> None:
         with self._session_lock:
             session = self._session
-        if session is not None:
-            session.request_stop()
+        if session is not None and not (unless_named and session.opened_because == "name"):
+            if game:
+                session.announce_game(game)
+            else:
+                session.request_stop()
 
     def join(self, timeout: Optional[float] = None) -> None:
         self._thread.join(timeout)
@@ -928,13 +982,16 @@ class ConversationLoop:
         if self.error is not None:
             raise self.error
 
-    def call(self, cue: str) -> str:
-        """Open the waiting conversation without a voice, from any thread: the model gets ``cue`` and
-        speaks first. "opening", or why not: "quiet_hours", "no_budget", "busy" (a conversation is
+    def call(self, cue: str, household: str = "") -> str:
+        """Open the waiting conversation without a voice, from any thread: the model gets ``cue`` (and
+        ``household`` if only people of this place are in view when it opens) and speaks first.
+        "opening", or why not: "quiet_hours", "no_budget", "busy" (a conversation is
         already on, or the next one is not waiting yet) or "talking_elsewhere" (another camera of the
         place talks)."""
+        if not self._allowed() or (self._mode and self._mode() != "companion"):
+            return "mode"
         quiet = self.config.quiet_hours
-        if quiet is not None and time_in_window(self._wall_minute(), quiet):
+        if self._mode is None and quiet is not None and time_in_window(self._wall_minute(), quiet):
             return "quiet_hours"
         if not self._budget_left():
             return "no_budget"
@@ -946,7 +1003,7 @@ class ConversationLoop:
                 other = self._seat.hold()
                 if other is not None:
                     return "busy" if other == self._seat.name else "talking_elsewhere"
-            if not session.open_now(cue):
+            if not session.open_now(cue, household):
                 if self._seat is not None:
                     self._seat.unhold()
                 return "busy"
@@ -958,6 +1015,9 @@ class ConversationLoop:
         try:
             budget_note = False
             while not self._stop.is_set():
+                if not self._allowed():
+                    self._stop.wait(0.15)
+                    continue
                 if not self._budget_left():
                     if not budget_note:
                         budget_note = True
@@ -983,14 +1043,18 @@ class ConversationLoop:
             self._engine.stop()
 
     def _remember(self, session: Any) -> None:
-        """Keep what was said with who said it (the person the pet recognized alone, while still enrolled)
-        and whether it may learn; tie each fact kept on purpose to the line that asked for it, and leave
-        out that line when the fact was forgotten in the same conversation, and every line that said a PIN."""
+        """Keep what was said with who said it (kept_as()) and whether it may learn; tie each fact kept on
+        purpose to the line that asked for it, and leave out that line when the fact was forgotten in the same
+        conversation, and every line that said a PIN."""
         transcript = list(getattr(session, "transcript", []))
         if self._talk is None or not transcript:
             return
-        audience = session.audience
-        speaker = audience.speaker if audience.speaker is not None and memory.enrolled(audience.speaker.id) else None
+        session.current_audience()  # who is there as it ends: someone may have come meanwhile
+        kept = kept_as(self.config, session.audiences)
+        if kept is None:
+            print_record(self._log, "talk_not_kept", conversation=session.conversation_id, reason="two people alone")
+            return
+        speaker, learn = kept
         asked = {fact_id: asking_line(transcript, at, pending) for fact_id, at, pending in getattr(session, "kept", [])}
         dropped = unsaid_lines(
             transcript,
@@ -1003,8 +1067,8 @@ class ConversationLoop:
         seqs = self._talk.add(
             session.conversation_id or transcript[0][0],
             lines,
-            speaker=None if speaker is None else speaker.id,
-            learn=speaker is not None and memory.learns(self.config, audience),
+            speaker=speaker,
+            learn=learn,
         )
         by_index = dict(zip([index for index in range(len(transcript)) if index not in dropped], seqs))
         for fact_id, index in asked.items():
@@ -1030,17 +1094,28 @@ class ConversationLoop:
         return True
 
     def _input_gate(self) -> Optional[str]:
+        if not self._allowed():
+            return "mode"
         quiet = self.config.quiet_hours
-        if quiet is not None and time_in_window(self._wall_minute(), quiet):
+        if self._mode is None and quiet is not None and time_in_window(self._wall_minute(), quiet):
             return "quiet_hours"
         return self._self_gate() or (None if self._seat is None else self._seat.speaking_elsewhere())
 
     def _converse(self) -> Dict[str, Any]:
         paused = threading.Event()
+        holding = threading.Event()
         post: Optional[Tuple[float, float]] = None
         changed = False
 
         def take_body(start_output: Callable[[], None]) -> None:
+            while not self._hands.acquire(timeout=0.1):
+                if self._stop.is_set() or not self._allowed():
+                    session.request_stop()
+                    return
+            holding.set()
+            if not self._allowed() or (self._mode and self._mode() == "quiet" and session.opened_because != "name"):
+                session.request_stop()
+                return
             self._engine.pause(on_paused=start_output)
             paused.set()
             if self._gaze is not None:
@@ -1072,7 +1147,7 @@ class ConversationLoop:
         )
         with self._session_lock:
             self._session = session
-        if self._stop.is_set():
+        if self._stop.is_set() or not self._allowed():
             session.request_stop()
         try:
             return asyncio.run(session.run())
@@ -1081,22 +1156,29 @@ class ConversationLoop:
                 self._session = None
             if self._seat is not None:
                 self._seat.release()
-            self._voice.release()
-            self._remember(session)
-            if self._gaze is not None:
-                self._gaze.end()
-            if changed and self._post is not None:
-                self._post(post)
-            if paused.is_set():
-                self._engine.resume()
-                print_record(
-                    self._log,
-                    "conversation_end",
-                    note="the pet is back",
-                    gaze_turns=None if self._gaze is None else self._gaze.turns,
-                    head_gestures=None if self._gaze is None else self._gaze.gestures,
-                    post="unchanged" if not changed else ("released" if post is None else [round(post[0], 3), round(post[1], 3)]),
-                )
+            try:
+                self._voice.release()
+                self._finish_session(session, paused, changed, post)
+            finally:
+                if holding.is_set():
+                    self._hands.release()
+
+    def _finish_session(self, session, paused, changed, post):
+        self._remember(session)
+        if self._gaze is not None:
+            self._gaze.end()
+        if changed and self._post is not None:
+            self._post(post)
+        if paused.is_set():
+            self._engine.resume()
+            print_record(
+                self._log,
+                "conversation_end",
+                note="the pet is back",
+                gaze_turns=None if self._gaze is None else self._gaze.turns,
+                head_gestures=None if self._gaze is None else self._gaze.gestures,
+                post="unchanged" if not changed else ("released" if post is None else [round(post[0], 3), round(post[1], 3)]),
+            )
 
 
 class _Stopped(Exception):
@@ -1130,6 +1212,9 @@ class SilentReplies:
         seek: Optional[Callable[[Callable[[], None]], Any]] = None,
         seat: Any = None,
         notify: Optional[Callable[[Event], None]] = None,
+        allowed: Callable[[], bool] = lambda: True,
+        attention_now: Optional[Callable[[], Optional[Attention]]] = None,
+        hands: Optional[threading.Lock] = None,
         clock: Clock = time.monotonic,
         rng: Optional[random.Random] = None,
     ):
@@ -1145,6 +1230,9 @@ class SilentReplies:
         self._seek = seek
         self._seat = seat
         self._notify = notify
+        self._allowed = allowed
+        self._attention_now = attention_now
+        self._hands = hands or threading.Lock()
         self._clock = clock
         self._rng = rng or random.Random()
         self._stop = threading.Event()
@@ -1176,12 +1264,16 @@ class SilentReplies:
             gate = VoiceGate(self._mic.sample_rate)
             while not self._stop.is_set():
                 item = self._next(source)
+                if not self._allowed():
+                    gate.reset()
+                    continue
                 if item is None or not gate.feed(item[1], item[2], self._still(item[0])):
                     continue
                 heard = self._addressed(source, gate.preroll())
                 gate.reset()
                 if heard is not None and not self._stop.is_set() and self._answers(heard[1]):
-                    self._answer(heard[0], source, gate)
+                    with self._hands:
+                        self._answer(heard[0], source, gate)
         except _Ended:
             print_record(self._log, "replies_end", note="the audio file ended")
         except BaseException as exc:
@@ -1228,13 +1320,13 @@ class SilentReplies:
         return since == math.inf or captured >= time.monotonic() - since + SETTLE_SECONDS
 
     def _check_stop(self) -> None:
-        if self._stop.is_set():
+        if self._stop.is_set() or not self._allowed():
             raise _Stopped()
 
     def _addressed(self, source: Any, preroll: List[bytes]) -> Optional[Tuple[str, List[bytes]]]:
         """How a voice was for the pet ("voice" without an attention check, "looking" or "name") and what was
         heard, or None."""
-        attention = self._attention
+        attention = self._attention_now() if self._attention_now else self._attention
         if attention is None:
             return "voice", preroll
         if attention.looking():
@@ -1284,7 +1376,7 @@ class SilentReplies:
     def _answer(self, by: str, source: Any, gate: VoiceGate) -> None:
         """Take the body, answer with the head until nobody has talked for the idle timeout, give it back. A stop
         meanwhile ends it before the head moves again; a failure of the head is raised (no reply is counted)."""
-        if self._stop.is_set():  # stopped while the place's arbiter decided: the turn it took goes back
+        if self._stop.is_set() or not self._allowed():  # stopped while the place's arbiter decided: the turn it took goes back
             if self._seat is not None:
                 self._seat.release()
             return

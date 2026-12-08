@@ -41,7 +41,9 @@ def forwarded_global_args(args: argparse.Namespace) -> List[str]:
 
 
 def cmd_mcp_config(args: argparse.Namespace) -> None:
-    launch = server_launch_command(forwarded_global_args(args), args.dry_run)
+    # A product's own package launches the server, so its profile (persona, instructions) comes with it.
+    module = "opticnerve" if args.product is None else args.product.name
+    launch = server_launch_command(forwarded_global_args(args), args.dry_run, module)
     if args.client:
         print(client_registration(args.client, args.name, launch))
         return

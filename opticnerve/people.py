@@ -26,6 +26,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 from . import paths
 from .errors import ConfigError
 from .files import exclusive_lock, write_atomic
+from .launcher import cli_name
 
 PEOPLE_DIR = "people"
 PERSON_FILE = "person.json"
@@ -53,6 +54,9 @@ class Person:
     learn: str
     enrolled_at: str
     templates: Tuple[Tuple[float, ...], ...]
+    recognize: bool = True
+    remember: bool = True
+    follow: bool = False
 
     def at_home(self, place: str) -> bool:
         return self.role == "owner" or place in self.places
@@ -111,7 +115,7 @@ def valid_template(item: Any) -> bool:
 
 
 def _invalid(path: Path, why: str) -> ConfigError:
-    return ConfigError(f"Invalid {path}: {why}. Delete that person with: opticnerve people delete NAME --yes")
+    return ConfigError(f"Invalid {path}: {why}. Delete that person with: {cli_name()} people delete NAME --yes")
 
 
 def _load(path: Path) -> Person:
@@ -128,7 +132,8 @@ def _load(path: Path) -> Person:
     templates = face.get("templates")
     if (
         not isinstance(templates, list)
-        or not 0 < len(templates) <= MAX_TEMPLATES
+        or len(templates) > MAX_TEMPLATES
+        or (not templates and data.get("role") != "owner")
         or not all(valid_template(item) for item in templates)
     ):
         raise _invalid(
@@ -141,6 +146,11 @@ def _load(path: Path) -> Person:
         raise _invalid(path, "its id must be its folder name, and it needs a name")
     if data.get("learn") not in LEARN:
         raise _invalid(path, f"learn must be one of {', '.join(LEARN)}")
+    switches = data.get("switches", {})
+    if not isinstance(switches, dict) or not all(
+        key in {"recognize", "remember", "follow"} and isinstance(value, bool) for key, value in switches.items()
+    ):
+        raise _invalid(path, "recognize, remember and follow must be switches (true or false)")
     return Person(
         id=data["id"],
         name=data["name"],
@@ -149,6 +159,9 @@ def _load(path: Path) -> Person:
         learn=data["learn"],
         enrolled_at=str(data.get("enrolled_at", "")),
         templates=tuple(tuple(float(value) for value in item) for item in templates),
+        recognize=switches.get("recognize", bool(templates)),
+        remember=switches.get("remember", True),
+        follow=switches.get("follow", False),
     )
 
 
@@ -161,15 +174,22 @@ def load_people() -> List[Person]:
 
 def people_at(place: str) -> List[Person]:
     """The people the pet may recognize at ``place``: the owner and that place's members."""
-    return [person for person in load_people() if person.at_home(place)]
+    return [person for person in load_people() if person.at_home(place) and person.recognize and person.templates]
 
 
 def find_person(name: str) -> Person:
     wanted = person_id(name)
-    for person in load_people():
-        if person.id == wanted:
-            return person
-    raise ConfigError(f"Nobody called {name!r} is enrolled; see: opticnerve people list")
+    person = person_by_id(wanted)
+    if person is not None:
+        return person
+    raise ConfigError(f"Nobody called {name!r} is enrolled; see: {cli_name()} people list")
+
+
+def person_by_id(pid: str) -> Optional[Person]:
+    if not isinstance(pid, str) or not PERSON_ID.fullmatch(pid):
+        return None
+    path = people_dir() / pid / PERSON_FILE
+    return _load(path) if path.is_file() else None
 
 
 def default_learn(role: str) -> str:
@@ -206,7 +226,7 @@ def _save_new(
     pid = person_id(name)
     people = load_people()
     if any(person.id == pid for person in people):
-        raise ConfigError(f"{name!r} is already enrolled; to enroll again: opticnerve people delete {pid} --yes")
+        raise ConfigError(f"{name!r} is already enrolled; to enroll again: {cli_name()} people delete {pid} --yes")
     if role == "owner" and any(person.role == "owner" for person in people):
         raise ConfigError("There is already an owner; enroll this person as a member (--role member)")
     data = {
@@ -223,6 +243,32 @@ def _save_new(
     path.parent.mkdir(parents=True, exist_ok=True)
     write_atomic(path, (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
     return _load(path)
+
+
+def panel_owner(name: str, now: datetime) -> Person:
+    """Select the named owner or create the first owner without enrolling a face."""
+    with changing():
+        pid = person_id(name)
+        for person in load_people():
+            if person.id == pid and person.role == "owner":
+                return person
+        return _save_new(name, "owner", [], [], now, default_learn("owner"))
+
+
+def set_switches(name: str, switches: dict) -> Person:
+    if (
+        not isinstance(switches, dict)
+        or not switches
+        or not all(key in {"recognize", "remember", "follow"} and isinstance(value, bool) for key, value in switches.items())
+    ):
+        raise ConfigError("Give one or more boolean switches: recognize, remember or follow.")
+    with changing():
+        person = find_person(name)
+        path = people_dir() / person.id / PERSON_FILE
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.setdefault("switches", {}).update(switches)
+        write_atomic(path, (json.dumps(data, ensure_ascii=False, indent=1) + "\n").encode("utf-8"))
+        return _load(path)
 
 
 def room_for_templates(person: Person) -> int:
@@ -267,6 +313,9 @@ def delete_person(name: str) -> Path:
     folder = people_dir() / person_id(name)
     with changing():
         if not folder.is_dir():
-            raise ConfigError(f"Nobody called {name!r} is enrolled; see: opticnerve people list")
+            raise ConfigError(f"Nobody called {name!r} is enrolled; see: {cli_name()} people list")
+        from .panel.devices import revoke_person
+
+        revoke_person(folder.name)
         shutil.rmtree(folder)
     return folder

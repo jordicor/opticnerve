@@ -6,11 +6,14 @@ import argparse
 import asyncio
 import sys
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import Any
 
 from ..config import REALTIME_PROVIDERS, REALTIME_TRANSPORTS, Config
+from ..launcher import cli_name
 from ..proc import print_json
 from .common import add_audio_source_arg, add_speaker_stream_arg, add_video_source_arg, command
+from .pet import stop_on_signals
 
 DEFAULT_IDLE_TIMEOUT_SECONDS = 60.0
 MIC_CHUNK_MS = 20
@@ -91,7 +94,7 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
     mode = processing_mode(config.camera_profile, args.audio_processing)
     echo = None if args.local_audio or mode != "off" else load_echo_calibration(config.camera_profile)
     if not args.local_audio and mode == "off" and echo is None:
-        print("[realtime] no echo calibration yet: run 'opticnerve probe-echo' on site to tune barge-in", file=sys.stderr)
+        print(f"[realtime] no echo calibration yet: run '{cli_name()} probe-echo' on site to tune barge-in", file=sys.stderr)
     audio_source = args.audio_source or (default_local_mic(config) if args.local_audio else None)
     max_minutes = args.max_minutes if args.max_minutes is not None else config.realtime_max_minutes
     output_config = config if args.local_audio else speaker_config(config)
@@ -148,7 +151,9 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
             dry_run_body=args.dry_run_body,
             picture=(lambda: fresh_picture(body)) if config.is_usb_camera or args.proactive_vision else None,
         )
-        summary = asyncio.run(session.run())
+        # SIGTERM or SIGHUP end the conversation as Ctrl-C does: the microphone, speaker and provider close.
+        with stop_on_signals(SimpleNamespace(stop_from_signal=lambda name: session.request_stop())):
+            summary = asyncio.run(session.run())
         if processor is not None:
             summary["audio_processing"] = processor.stats()
             summary["microphone"] = mic.stats()

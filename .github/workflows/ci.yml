@@ -44,7 +44,7 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Install
-        run: uv sync --extra vision --extra mcp --extra chatgpt --extra realtime --extra webrtc --extra companion --group dev
+        run: uv sync --extra vision --extra mcp --extra chatgpt --extra realtime --extra webrtc --extra companion --extra panel --group dev
 
       - name: Lint
         run: uv run ruff check opticnerve tests

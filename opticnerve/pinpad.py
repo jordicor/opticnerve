@@ -24,8 +24,9 @@ import sys
 import threading
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
-from . import pin
+from . import launcher, pin
 from .errors import ConfigError
+from .launcher import cli_name
 
 PAD_SECONDS = 180
 # The window shows within this, and goes within this once the bridge closes its pipe.
@@ -45,7 +46,7 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "pause": "a pause",
         "lock": "it locks",
         "paused": "Too many wrong tries: try again in {minutes} minutes",
-        "locked": "The PIN is locked: unlock it on the computer with opticnerve pin unlock",
+        "locked": "The PIN is locked: unlock it on the computer with {command} pin unlock",
         "refused": "Not now: the conversation is not with the owner, or someone unknown is in view",
         "invalid": "A PIN is {low} to {high} digits",
         "error": "The PIN could not be checked: see the computer",
@@ -63,7 +64,7 @@ TEXTS: Dict[str, Dict[str, str]] = {
         "pause": "una pausa",
         "lock": "que se bloquee",
         "paused": "Demasiados intentos: vuelve a probar dentro de {minutes} minutos",
-        "locked": "El PIN está bloqueado: desbloquéalo en el ordenador con opticnerve pin unlock",
+        "locked": "El PIN está bloqueado: desbloquéalo en el ordenador con {command} pin unlock",
         "refused": "Ahora no: la conversación no es con el dueño, o hay alguien desconocido a la vista",
         "invalid": "Un PIN son de {low} a {high} cifras",
         "error": "No se pudo comprobar el PIN: mira el ordenador",
@@ -75,7 +76,8 @@ TEXTS: Dict[str, Dict[str, str]] = {
 
 def available() -> bool:
     """Whether this computer can show the keypad: Tk is installed and, on Linux, there is a display."""
-    if importlib.util.find_spec("tkinter") is None:
+    # The tkinter package ships with Python; its Tk library (_tkinter) may not.
+    if importlib.util.find_spec("_tkinter") is None:
         return False
     if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         return False
@@ -97,6 +99,8 @@ def reply_text(language: str, reply: Dict[str, Any]) -> str:
         return texts["paused"].format(minutes=reply.get("minutes_left", pin.PAUSE_MINUTES))
     if result == "invalid":
         return texts["invalid"].format(low=pin.MIN_DIGITS, high=pin.MAX_DIGITS)
+    if result == "locked":
+        return texts["locked"].format(command=cli_name())
     return texts.get(str(result), texts["refused"])
 
 
@@ -144,6 +148,8 @@ class PinPad:
                 room,
                 "--seconds",
                 f"{seconds:g}",
+                "--command",
+                cli_name(),
             ]
         )
         self._process: Optional[subprocess.Popen] = None
@@ -446,7 +452,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--purpose", choices=PURPOSES, default="conversation")
     parser.add_argument("--room", default="")
     parser.add_argument("--seconds", type=float, default=PAD_SECONDS)
+    parser.add_argument("--command", default=launcher.DEFAULT, help="The command the owner types (the unlock hint).")
     args = parser.parse_args(argv)
+    launcher.use(args.command)
     run_window(args.language, args.title, args.purpose, args.room, args.seconds)
 
 

@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ..ptz import clamp_position
+from .pictures import STREAM_LAG_SECONDS
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -64,6 +65,8 @@ COPY_SIMILARITY = 0.50
 # recheck borrows that stream for its full-resolution stills (KeyframeFeed).
 RECOGNITION_SIZE = (1280, 720)
 RECOGNITION_FRAMES = 3
+# Someone enrolled is known only when clear in at least this many frames: one look is not enough.
+KNOWN_LOOKS = 2
 RECOGNITION_SECONDS = 5.0
 RECOGNITION_FIRST_FRAME_SECONDS = 30.0
 RECOGNITION_STALL_SECONDS = 15.0
@@ -261,6 +264,16 @@ class Presence:
         return not self.known and self.others > 0
 
 
+def settled_frames(frames: Sequence[Tuple[float, Any]], still: float, now: float) -> List[Tuple[float, Any]]:
+    """The (monotonic time, frame) pairs taken since the head settled ``still`` seconds before ``now``; none
+    while fewer than KNOWN_LOOKS. A turning head blurs every face and the stream shows it STREAM_LAG_SECONDS
+    late, so a face of before the turn is not in view now; and one look would make someone enrolled a guest."""
+    if still < STREAM_LAG_SECONDS:
+        return []
+    since = [(at, frame) for at, frame in frames if at >= now - still + STREAM_LAG_SECONDS]
+    return since if len(since) >= KNOWN_LOOKS else []
+
+
 class PeopleRecognizer:
     """Who is in view among the people enrolled at ``place``, read from disk at every call, so a person deleted
     is no longer recognized. Run when a conversation opens (on the last frames of the main stream), not on every
@@ -290,7 +303,7 @@ class PeopleRecognizer:
         frames_seen = [self._frame(identify, frame) for frame in frames]
         clear = Counter(person for seen in frames_seen for kind, person in seen if kind == "known")
         latest = {person for kind, person in frames_seen[-1] if kind == "known"}
-        known = {person for person in latest if clear[person] >= 2 and 2 * clear[person] > len(frames_seen)}
+        known = {person for person in latest if clear[person] >= KNOWN_LOOKS and 2 * clear[person] > len(frames_seen)}
         others = max(
             sum(1 for kind, person in seen if kind == "other" or (person is not None and person not in known))
             for seen in frames_seen

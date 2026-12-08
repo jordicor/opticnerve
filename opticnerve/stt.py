@@ -17,6 +17,7 @@ import requests
 from . import paths
 from .config import DEFAULT_STT_BACKEND, STT_BACKENDS, Config, resolve_out
 from .errors import ConfigError
+from .launcher import cli_name
 from .local_whisper import require_local_engine, transcribe_local
 from .media import listen, parse_media_source
 from .security import mask_secret
@@ -136,7 +137,7 @@ def stt_backend_is_configured(config: Config, backend: str, stt_url: Optional[st
 def require_stt_backend_config(config: Config, backend: str, stt_url: Optional[str]) -> None:
     if backend == "local-whisper":
         if not config.whisper_profile:
-            raise ConfigError("Configure local speech recognition with 'opticnerve setup --hearing'.")
+            raise ConfigError(f"Configure local speech recognition with '{cli_name()} setup --hearing'.")
         require_local_engine()
     elif backend == "local-http":
         if not stt_url:

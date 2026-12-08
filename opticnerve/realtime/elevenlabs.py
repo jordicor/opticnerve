@@ -94,7 +94,7 @@ SKIP_TURN = {
     "type": "system",
     "name": "skip_turn",
     "description": "Stay silent when what you just heard was not addressed to you: people talking to each other, "
-    "a call, the TV, or someone speaking on camera while filming.",
+    "a call, the TV, or someone talking to an audience (a video being recorded).",
     "params": {"system_tool_type": "skip_turn"},
 }
 # Switches speech recognition and the voice to the language the person speaks; an empty description keeps the
@@ -211,7 +211,8 @@ def client_tool(spec: ToolSpec) -> Dict[str, Any]:
         "description": spec.description,
         "parameters": tool_parameters(spec.parameters),
         "expects_response": True,
-        # A queued Pocket aim can wait behind another 40-second aim, then capture and upload its final view.
+        # A queued Pocket aim can wait behind another 40-second aim, then capture and upload its final view; a
+        # search turns a pan-tilt head through its stops and asks the brain, another camera answers over RTSP.
         "response_timeout_secs": 120
         if spec.name
         in (
@@ -227,6 +228,10 @@ def client_tool(spec: ToolSpec) -> Dict[str, Any]:
             "camera_scan",
             "camera_look_at_place",
             "voice_say",
+            "find_person",
+            "look_at",
+            "look_at_place",
+            "look_everywhere",
         )
         else TOOL_TIMEOUT_SECONDS,
     }
@@ -238,7 +243,8 @@ def client_tool(spec: ToolSpec) -> Dict[str, Any]:
     ):
         config["pre_tool_speech"] = "force"
         config["execution_mode"] = "post_tool_speech"
-    if spec.name in {"voice_say", "camera_tracking_view", "camera_track", "camera_confirm_command"}:
+    # verify_pin reads the PIN from the person's turn: a word of the agent before it would end that turn.
+    if spec.name in {"voice_say", "camera_tracking_view", "camera_track", "camera_confirm_command", "verify_pin"}:
         config["pre_tool_speech"] = "off"
     if spec.name == "voice_say":
         config["interruption_mode"] = "allow"
@@ -340,8 +346,11 @@ class AgentStore:
             raise RuntimeError(f"ElevenLabs Agents {method} {path} failed (HTTP {response.status_code}): {detail}")
         return response.json() if response.content else {}
 
-    def tool(self, tool_config: Dict[str, Any]) -> str:
-        known = self.data["tools"].get(tool_config["name"])
+    def tool(self, camera: str, tool_config: Dict[str, Any]) -> str:
+        """The id of a tool as ``camera`` describes it (its head, its places): each camera keeps its own, so two
+        cameras never rewrite one tool in turn."""
+        key = f"{camera}/{tool_config['name']}"
+        known = self.data["tools"].get(key)
         digest = _digest(tool_config)
         if known is None:
             created = self._api("POST", "/convai/tools", json={"tool_config": tool_config})
@@ -349,7 +358,7 @@ class AgentStore:
         elif known["hash"] != digest:
             self._api("PATCH", f"/convai/tools/{known['id']}", json={"tool_config": tool_config})
             known = {"id": known["id"], "hash": digest}
-        self.data["tools"][tool_config["name"]] = known
+        self.data["tools"][key] = known
         return known["id"]
 
     def agent(self, key: str, body: Dict[str, Any]) -> str:
@@ -444,7 +453,8 @@ class ElevenLabsAgent(WebSocketAdapter):
         with exclusive_lock(paths.runtime_dir() / f"{STORE_NAME}.lock", PREPARE_LOCK_SECONDS, busy):
             store = self._store = AgentStore(self.config)
             try:
-                tool_ids = [store.tool(client_tool(tool)) for tool in tools]
+                camera = self.config.camera_profile
+                tool_ids = [store.tool(camera, client_tool(tool)) for tool in tools]
                 follow = self.language == AUTO
                 # A fixed-language agent starts in the configured language; each conversation sets its own.
                 body = agent_body(
@@ -462,13 +472,14 @@ class ElevenLabsAgent(WebSocketAdapter):
                     if follow and self.voice_ids
                     else None,
                 )
-                # One agent per LLM and tool set as well, so a conversation with another brain or other tools (vision
-                # off, a USB camera, the check of custom instructions) does not rewrite the agent the next one needs.
+                # One agent per camera, LLM and tool set as well, so a conversation with another camera, brain or other
+                # tools (vision off, a USB camera, the check of custom instructions) does not rewrite the agent the next
+                # one needs.
                 tool_set = _digest(sorted(tool.name for tool in tools))[:12]
                 # Voice choices may coexist. Omitting a voice in PATCH would also leave the previous voice in place.
                 voices = _digest([body["conversation_config"]["tts"], body["conversation_config"].get("language_presets")])[:12]
                 agent_id = store.agent(
-                    f"{self.audio_format}-{'auto' if follow else 'fixed'}-{self.model}-{tool_set}-{voices}", body
+                    f"{camera}/{self.audio_format}-{'auto' if follow else 'fixed'}-{self.model}-{tool_set}-{voices}", body
                 )
             finally:
                 store.save()

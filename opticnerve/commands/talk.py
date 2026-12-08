@@ -7,6 +7,7 @@ from typing import Any
 
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..proc import print_json
 from ..talk import TalkMemory
 from .common import command
@@ -22,7 +23,7 @@ def cmd_talk_show(config: Config, args: argparse.Namespace) -> None:
         print_json({"place": config.place, "path": str(memory.path), **memory.snapshot(args.turns)})
         return
     text = memory.context()
-    print(text or f"Nothing said in {config.place} yet: talk with the pet in 'opticnerve live'.")
+    print(text or f"Nothing said in {config.place} yet: talk with the pet in '{cli_name()} live'.")
     print(f"Place: {config.place} ({memory.path})")
 
 

@@ -1,0 +1,1 @@
+Understand requests to play however the person phrases them. Say you are starting the game, then call play_game with their choice of Red Light, Green Light or Statues, the rounds and kids mode. The game takes over after they hear you.

@@ -8,7 +8,7 @@ Los modelos de IA ya pueden mirar una imagen y mantener una conversación hablad
 
 Funciona en tu ordenador como herramienta de línea de comandos y como servidor MCP. Es libre y de código abierto, con licencia MIT, sin cuenta ni servicio en la nube propios. Los proveedores de IA que actives usan tus propias cuentas, y los sonidos, gestos, juegos y comportamientos de mascota de la cámara funcionan sin ninguna IA.
 
-**Estado:** 0.2.0, una de las primeras versiones públicas. Los comandos y la API de Python aún pueden cambiar, y por eso los productos hechos con Opticnerve fijan una versión exacta.
+**Estado:** 0.3.0, una de las primeras versiones públicas. Los comandos y la API de Python aún pueden cambiar, y por eso los productos hechos con Opticnerve fijan una versión exacta.
 
 ## Para quién es
 

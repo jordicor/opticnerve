@@ -42,7 +42,8 @@ from . import paths
 from .ai_json import parse_ai_json
 from .config import Config
 from .errors import ConfigError
-from .people import PERSON_FILE, Person, load_people, people_dir
+from .launcher import cli_name
+from .people import PERSON_FILE, Person, find_person, load_people, people_dir, person_by_id
 from .store import STORE_FILE, connect, exists, pet_path, place_path, wipe_free_pages, write
 
 PET = "pet"
@@ -65,7 +66,6 @@ DEFAULT_SLEEP_WINDOW = (2 * 60, 5 * 60)
 STAT_EVENTS = {"conversation": "conversations", "game": "games_played"}
 STAT_COUNTERS = ("conversations", "games_played")
 FACT_ID = re.compile(r"^([a-z0-9][a-z0-9-]*)-([1-9][0-9]*)$")
-CLEAR_HINT = "opticnerve memory clear --yes"
 # Shared by every brain that offers remember/recall/forget tools (live, realtime, converse, MCP).
 MEMORY_TOOL_GUIDANCE = (
     "Keep a fact only when someone asks you to keep it, never what you see in images. about: person (the one you "
@@ -129,7 +129,8 @@ class Fact:
 class Audience:
     """Who a conversation is with, as far as the camera can tell: it decides what the pet may tell and keep.
     ``guests``: faces clear enough to tell that matched nobody; ``unclear``: sure faces too small or turned
-    to tell; ``owner_channel``: the CLI or the MCP server, which act for the owner."""
+    to tell; ``owner_channel``: the CLI or the MCP server, which act for the owner; ``looked``: False when there
+    was no picture to tell anyone by (the head turning, the stream starting), counted as one guest."""
 
     place: str
     camera: str
@@ -137,13 +138,21 @@ class Audience:
     guests: int = 0
     unclear: int = 0
     owner_channel: bool = False
+    looked: bool = True
 
     @classmethod
     def seen(cls, config: Config, presence: Any) -> "Audience":
         """From a faces.Presence (None: nobody is enrolled here, or recognition is off)."""
         if presence is None:
             return cls(config.place, config.camera_profile)
-        return cls(config.place, config.camera_profile, tuple(presence.known), presence.others, presence.unclear)
+        return cls(
+            config.place,
+            config.camera_profile,
+            tuple(presence.known),
+            presence.others,
+            presence.unclear,
+            looked=presence.seen,
+        )
 
     @classmethod
     def owner(cls, config: Config) -> "Audience":
@@ -158,6 +167,12 @@ class Audience:
     @property
     def only_guests(self) -> bool:
         return self.guests > 0 and not self.known
+
+    @property
+    def only_household(self) -> bool:
+        """Everyone in view is someone of this place the pet recognized (or the owner acts through the CLI or the
+        MCP server): what the house itself recorded, such as kept sounds with its voices in them, is for them."""
+        return self.owner_channel or (bool(self.known) and not self.guests and not self.unclear)
 
     @property
     def readers(self) -> Tuple[Person, ...]:
@@ -243,7 +258,7 @@ def store_path(scope: str, place: str) -> Path:
     if scope == PLACE:
         return place_path(place)
     if not enrolled(scope):
-        raise ConfigError(f"Nobody with the id {scope!r} is enrolled; see: opticnerve people list")
+        raise ConfigError(f"Nobody with the id {scope!r} is enrolled; see: {cli_name()} people list")
     return people_dir() / scope / STORE_FILE
 
 
@@ -259,6 +274,14 @@ def _here(scope: str, place: str, owner_id: Optional[str]) -> Tuple[str, Tuple[A
     if scope == PLACE or scope == owner_id:
         return "1", ()
     return "facts.place = ?", (place,)
+
+
+def _covering(scope: str, place: str, source_role: str) -> Tuple[str, Tuple[Any, ...]]:
+    """The facts of a store that already reach everywhere a new one told at ``place`` by ``source_role`` would:
+    only such a fact makes it a duplicate (the same words said in another place are that place's own)."""
+    if scope == PET and source_role == "owner":
+        return "facts.source_role = 'owner'", ()
+    return _here(scope, place, _owner_id())
 
 
 def _fact(scope: str, row: Any) -> Fact:
@@ -293,31 +316,43 @@ def add_fact(
 ) -> Fact:
     """Keep one fact in ``scope``; refuses a learned one that was forgotten (asking to keep it again lifts the
     tombstone). A fact already known, active or archived, stays one fact: said again it is active again,
-    asked to keep it is kept on purpose from then on (safe from the night), else refused. ``replaces``: a
-    learned fact (active or archived) this one updates."""
+    asked to keep it is kept on purpose from then on (safe from the night), else refused. Only one said in this
+    place by the same kind of person (owner or member), or by the same person anywhere (the owner's facts travel),
+    changes that way: an active one of others is refused,
+    an archived one of others leaves it be and this becomes a fact of its own. ``replaces``: a learned fact
+    (active or archived) this one updates."""
     clean = clean_fact_text(text)
     key = text_key(clean)
     path = store_path(scope, place)
+
+    if scope not in (PLACE, PET) and not find_person(scope).remember:
+        raise Refused("consent", "This person has turned off keeping facts about them.")
 
     def made(number: int) -> Fact:
         return Fact(scope, number, clean, explicit, *source, place, camera, conversation, tuple(lines), _utc_now(), "active")
 
     if dry_run and not exists(path):
         return made(1)  # a rehearsal creates no store
+    reach, reach_params = _covering(scope, place, source[1])
     with connect(path) as db, write(db):
         same = db.execute(
-            "SELECT * FROM facts WHERE key = ? AND status IN ('active', 'archived') ORDER BY status = 'active' DESC LIMIT 1",
-            (key,),
+            f"SELECT * FROM facts WHERE key = ? AND status IN ('active', 'archived') AND {reach} "
+            "ORDER BY status = 'active' DESC LIMIT 1",
+            (key, *reach_params),
         ).fetchone()
-        if same is not None:
-            known = _fact(scope, same)
-            if (explicit and not known.explicit) or known.status == "archived":
-                if not dry_run:
-                    db.execute(
-                        "UPDATE facts SET status = 'active', explicit = MAX(explicit, ?) WHERE id = ?",
-                        (int(explicit), known.number),
-                    )
-                return dataclasses.replace(known, status="active", explicit=known.explicit or explicit)
+        known = None if same is None else _fact(scope, same)
+        ours = known is not None and (
+            (known.place, known.source_role) == (place, source[1])
+            or (known.source_id is not None and known.source_id == source[0])
+        )
+        if known is not None and ours and ((explicit and not known.explicit) or known.status == "archived"):
+            if not dry_run:
+                db.execute(
+                    "UPDATE facts SET status = 'active', explicit = MAX(explicit, ?) WHERE id = ?",
+                    (int(explicit), known.number),
+                )
+            return dataclasses.replace(known, status="active", explicit=known.explicit or explicit)
+        if known is not None and (ours or known.status == "active"):
             raise Refused("known", f"Already remembered as {known.id}")
         forgotten = db.execute("SELECT 1 FROM tombstones WHERE hash = ?", (key,)).fetchone() is not None
         if forgotten and not explicit:
@@ -348,6 +383,10 @@ def link_lines(scope: str, place: str, number: int, seqs: Sequence[int]) -> None
         db.execute("UPDATE facts SET lines = ? WHERE id = ? AND lines = '[]'", (json.dumps(sorted(set(seqs))), number))
 
 
+class FactNotFound(ConfigError):
+    """The requested fact has been deleted or never existed in this store."""
+
+
 def get_fact(scope: str, place: str, number: int) -> Fact:
     path = store_path(scope, place)
     row = None
@@ -355,7 +394,7 @@ def get_fact(scope: str, place: str, number: int) -> Fact:
         with connect(path) as db:
             row = db.execute("SELECT * FROM facts WHERE id = ?", (number,)).fetchone()
     if row is None:
-        raise ConfigError(f"There is no fact {scope}-{number}" + (f" in {place}" if scope == PLACE else ""))
+        raise FactNotFound(f"There is no fact {scope}-{number}" + (f" in {place}" if scope == PLACE else ""))
     return _fact(scope, row)
 
 
@@ -595,7 +634,7 @@ def remember(audience: Audience, text: str, about: str, conversation: Optional[s
         speaker = audience.speaker
         if speaker is None:
             if audience.owner_channel:
-                raise ConfigError("Your owner is not enrolled yet (opticnerve people add NAME --role owner)")
+                raise ConfigError(f"Your owner is not enrolled yet ({cli_name()} people add NAME --role owner)")
             raise ConfigError(
                 "You do not recognize the one person you are talking with, so you cannot keep a fact about them "
                 "(they can face you, alone, and ask again); you can keep it for the place"
@@ -652,7 +691,7 @@ def forget(audience: Audience, fact_id: str, dry_run: bool = False) -> Dict[str,
 def learns(config: Config, audience: Audience) -> bool:
     """Whether the pet may learn from this conversation: at this camera, and from the one person it is with."""
     speaker = audience.speaker
-    return config.learn_from_talk and speaker is not None and speaker.learn == "conversation"
+    return config.learn_from_talk and speaker is not None and speaker.remember and speaker.learn == "conversation"
 
 
 def owner_name() -> Optional[str]:
@@ -687,6 +726,7 @@ class Learning:
             if self.allowed
             and line["learn"]
             and line["speaker"] in self._people
+            and self._people[line["speaker"]].remember
             and self._people[line["speaker"]].learn == "conversation"
         }
         conversations = {(line["conversation"], line["camera"]) for line in pending}
@@ -786,8 +826,11 @@ class Learning:
         speaker = speakers.pop()
         if about not in (PLACE, PET) and about != speaker:
             raise Refused("about", "a person is learned about only from their own conversations")
-        if not enrolled(speaker):
+        person = person_by_id(speaker)
+        if person is None:
             raise Refused("lines", "the person is no longer enrolled")
+        if not person.remember or person.learn != "conversation":
+            raise Refused("consent", "the person no longer allows learning from their conversations")
         replaces = operation.get("replaces")
         number = None
         if replaces is not None:
@@ -860,6 +903,13 @@ def claim_night(place: str, night: str, kind: str = "slept_on") -> bool:
     return True
 
 
+def release_night(place: str, night: str, kind: str = "slept_on") -> None:
+    """A sleep claimed for ``night`` failed: the next look (of any camera of the place) tries it again."""
+    with connect(place_path(place)) as db, write(db):
+        if _stat(db, kind) == night:
+            db.execute("DELETE FROM stats WHERE name = ?", (kind,))
+
+
 def _merge(db: Any, scope: str, place: str, numbers: List[int], text: Any) -> Fact:
     """One learned fact in place of several of one person: the old ones become its older versions, so
     forgetting any of them forgets it and the lines they all came from."""
@@ -876,8 +926,10 @@ def _merge(db: Any, scope: str, place: str, numbers: List[int], text: Any) -> Fa
         raise Refused("merge", "merges only facts learned from the same person")
     if db.execute("SELECT 1 FROM tombstones WHERE hash = ?", (key,)).fetchone() is not None:
         raise Refused("forgotten", "this was forgotten on purpose")
+    reach, reach_params = _covering(scope, place, olds[0].source_role)
     same = db.execute(
-        f"SELECT id FROM facts WHERE key = ? AND status IN ('active', 'archived') AND id NOT IN ({marks})", (key, *numbers)
+        f"SELECT id FROM facts WHERE key = ? AND status IN ('active', 'archived') AND id NOT IN ({marks}) AND {reach}",
+        (key, *numbers, *reach_params),
     ).fetchone()
     if same is not None:
         raise Refused("known", f"already known as {scope}-{same['id']}")
@@ -1039,10 +1091,8 @@ def sleep(place: str, brain: Any, language: str) -> Dict[str, Any]:
     """One night of a place: the place's facts, what the pet learned about itself there, and the facts of each
     person at home there learned there. Only what the pet learned from people who let it learn (now) goes to
     ``brain``; None: only the archive cap."""
-    from .people import people_at
-
-    people = people_at(place)
-    learners = [person.id for person in people if person.learn == "conversation"]
+    people = [person for person in load_people() if person.at_home(place)]
+    learners = [person.id for person in people if person.remember and person.learn == "conversation"]
     stores = [(PLACE, f"the place {place}"), (PET, "the pet itself")]
     stores += [(person.id, f"{person.name}, a person the pet knows") for person in people]
     return {scope: sleep_store(scope, place, brain, language, subject, learners) for scope, subject in stores}
@@ -1079,8 +1129,8 @@ def clear_facts() -> List[str]:
 
 
 def drop_person(person_id: str) -> None:
-    """Before 'people delete' removes their folder: nothing kept elsewhere points at that person any more,
-    and a summary of a place that holds what they said goes."""
+    """Before 'people delete' removes their folder: nothing kept elsewhere points at that person any more, and
+    the lines of their conversations in each place go, with a summary that may hold them."""
     from .talk import TalkMemory
 
     for scope, place, path in existing_stores():

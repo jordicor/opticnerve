@@ -55,6 +55,7 @@ from ..ai_json import parse_ai_json
 from ..config import parse_instant
 from ..errors import ConfigError
 from ..files import write_atomic
+from ..launcher import cli_name
 from .camera_model import CameraModel, Frame, Pose, approaches, box_directions, refine_poses, yaw_gap
 from .house import house_dir
 
@@ -537,13 +538,13 @@ class Panorama:
         if not isinstance(data, dict) or data.get("version") != PANORAMA_VERSION:
             raise ConfigError(
                 f"The panorama {path} was made by another version (expected {PANORAMA_VERSION}). "
-                "Erase it ('opticnerve house clear --yes') and scan again."
+                f"Erase it ('{cli_name()} house clear --yes') and scan again."
             )
         if data.get("camera") != model.to_dict():
             raise ConfigError(
                 f"The panorama {path} was made with another camera model than this camera's (OPTICNERVE_CAMERA_MODEL or "
                 '"model" in its cameras.json profile): its places would point elsewhere. Erase it '
-                "('opticnerve house clear --yes', with --camera NAME for a profile) and scan again."
+                f"('{cli_name()} house clear --yes', with --camera NAME for a profile) and scan again."
             )
         return data
 

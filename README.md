@@ -8,7 +8,7 @@ AI models can already look at a picture and hold a spoken conversation. Putting 
 
 It runs on your computer as a command-line tool and an MCP server. It's free and open source under the MIT license, with no account or cloud service of its own. The AI providers you turn on use your own accounts, and the camera's sounds, gestures, games and pet behaviors work with no AI at all.
 
-**Status:** 0.2.0, an early public release. Commands and the Python API may still change, which is why the products built on Opticnerve pin an exact version.
+**Status:** 0.3.0, an early public release. Commands and the Python API may still change, which is why the products built on Opticnerve pin an exact version.
 
 ## Who it's for
 

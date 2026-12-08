@@ -8,7 +8,8 @@ from typing import Any, Dict, List
 from .. import memory
 from ..config import Config
 from ..errors import ConfigError
-from ..memory import CLEAR_HINT, MAX_FACT_CHARS, PET, PLACE, Audience
+from ..launcher import cli_name
+from ..memory import MAX_FACT_CHARS, PET, PLACE, Audience
 from ..mind.brain import MIND_BRAINS, REASONING_EFFORTS
 from ..people import load_people, person_id
 from ..proc import print_json
@@ -52,7 +53,7 @@ def cmd_memory_show(config: Config, args: argparse.Namespace) -> None:
         for fact in store["facts"]:
             how = "kept on purpose" if fact["explicit"] else "learned"
             print(f"  [{fact['id']}] {fact['said_at'][:10]} ({how}) {fact['text']}")
-    print("Other places: --camera NAME. Search: opticnerve memory search WORDS.")
+    print(f"Other places: --camera NAME. Search: {cli_name()} memory search WORDS.")
 
 
 def _scope(config: Config, about: str) -> str:
@@ -60,7 +61,7 @@ def _scope(config: Config, about: str) -> str:
         return about
     scope = person_id(about)
     if scope not in {person.id for person in load_people()}:
-        raise ConfigError(f"Nobody called {about!r} is enrolled; see: opticnerve people list")
+        raise ConfigError(f"Nobody called {about!r} is enrolled; see: {cli_name()} people list")
     return scope
 
 
@@ -109,7 +110,9 @@ def cmd_memory_sleep(config: Config, args: argparse.Namespace) -> None:
 
 def cmd_memory_clear(config: Config, args: argparse.Namespace) -> None:
     if not args.yes:
-        raise ConfigError(f"memory clear erases every fact the pet keeps and its stats; confirm with: {CLEAR_HINT}")
+        raise ConfigError(
+            f"memory clear erases every fact the pet keeps and its stats; confirm with: {cli_name()} memory clear --yes"
+        )
     print_json({"cleared": memory.clear_facts()})
 
 

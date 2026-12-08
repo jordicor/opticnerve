@@ -9,7 +9,7 @@ import sys
 import traceback
 from typing import Iterable, Optional
 
-from . import __version__, paths
+from . import __version__, launcher, paths
 from .commands import COMMAND_MODULES
 from .config import LANGUAGES, SPEECH_MODES, Config
 from .errors import ConfigError
@@ -66,7 +66,10 @@ def load_config(args: argparse.Namespace) -> Config:
     return dataclasses.replace(config, **overrides) if overrides else config
 
 
-def main(argv: Optional[Iterable[str]] = None, *, product: Optional[ProductProfile] = None) -> int:
+def main(argv: Optional[Iterable[str]] = None, *, product: Optional[ProductProfile] = None, command: Optional[str] = None) -> int:
+    """Run one command. ``command`` is what the user types to run this program, when it is not its own name
+    (a product's container: its compose command); messages tell them to run that."""
+    launcher.use(command or (product.name if product else launcher.DEFAULT))
     # Agents read our JSON through pipes; Windows would otherwise pick a legacy code page.
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -86,7 +89,7 @@ def main(argv: Optional[Iterable[str]] = None, *, product: Optional[ProductProfi
             if product:
                 config = dataclasses.replace(
                     config,
-                    persona=config.persona if args.persona or os.getenv("OPTICNERVE_PERSONA") else product.persona,
+                    persona=config.persona if args.persona or os.getenv("OPTICNERVE_PERSONA", "").strip() else product.persona,
                     pet_name=config.pet_name or product.default_name,
                     product_instructions=product.instructions[config.language],
                     product_help="" if product.help is None else str(product.help),

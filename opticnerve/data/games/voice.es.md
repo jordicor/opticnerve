@@ -1,0 +1,1 @@
+Entiende que te piden jugar aunque lo expresen con otras palabras. Di que vas a empezar y llama a play_game con el juego elegido (luz roja, luz verde, también llamado escondite inglés, o estatuas), las rondas y el modo infantil. El juego empieza después de que te oigan.

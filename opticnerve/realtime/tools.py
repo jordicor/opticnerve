@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .. import memory, paths, pin
 from ..brains.ollama import CONVERSE_MOVE_MAX_SECONDS
-from ..config import Config
+from ..config import Config, parse_instant
 from ..devices import capabilities
 from ..errors import ConfigError
 from ..expressions import resolve_emotion
@@ -134,6 +134,9 @@ LOOK_TOOLS = (
 # Kept recordings: how far back heard_sounds looks by default, how many it lists, how loud they play.
 HEARD_HOURS = 24.0
 HEARD_LIST_LIMIT = 30
+# house_diary: the hours it reads back by default, and the latest notes it returns.
+DIARY_HOURS = 24.0
+DIARY_LIST_LIMIT = 40
 HEARD_PLAY_PEAK = 0.5
 
 
@@ -223,11 +226,14 @@ def build_tools(
     keypad: bool = False,
     volume: bool = False,
     skip_turn: bool = False,
+    diary: bool = False,
+    games: bool = False,
 ) -> List[ToolSpec]:
     """The conversation tools (``volume``: speaker_volume); without ``body_language`` no express, gesture, move or play_sound (the head
     moves by itself while the pet talks, see live.GazeKeeper). ``places``: the other places look_at_place
     reaches, with the rooms of their cameras (none: no such tool). ``pin_set``: the owner has a PIN (verify_pin);
-    ``keypad``: this computer can show the PIN keypad (pin_pad)."""
+    ``keypad``: this computer can show the PIN keypad (pin_pad). ``diary``: the house diary of this camera
+    (house_diary), for a pet that lives in a house."""
     persona = active_persona(config)
     gestures = load_gestures()
     emotions = ", ".join(f"{name} ({emotion.description})" for name, emotion in persona.emotions.items())
@@ -367,6 +373,34 @@ def build_tools(
                 _object({"query": {"type": "string", "description": "The question, in plain words."}}, ["query"]),
             )
         )
+    if games:
+        tools.append(
+            ToolSpec(
+                "play_game",
+                "Start a physical party game after announcing it. Players stay anonymous.",
+                _object(
+                    {
+                        "game": _enum_property(["red-light", "statues"], "Game to play"),
+                        "rounds": {"type": "integer", "minimum": 1, "maximum": 50},
+                        "kids": {"type": "boolean"},
+                    },
+                    ["game"],
+                ),
+            )
+        )
+    if diary:
+        tools.append(
+            ToolSpec(
+                "house_diary",
+                "Read your house diary: what you noticed (your notes, light changes, when someone was in view, never who a "
+                "stranger was), newest last. Use it when they ask whether anything happened today, at night or while they "
+                "were away; only for people of this place you recognize, with nobody else in view.",
+                _object(
+                    {"hours": {"type": "number", "description": f"How many hours back (default 24, at most {24 * 7})."}},
+                    [],
+                ),
+            )
+        )
     if heard:
         tools.extend(
             [
@@ -381,8 +415,9 @@ def build_tools(
                 ),
                 ToolSpec(
                     "play_heard_sound",
-                    "Play one kept recording through your speaker so they hear it. Say first which one it is; stay quiet "
-                    "while it plays (the result says how long it lasts).",
+                    "Play one kept recording through your speaker so they hear it: only for people of this place you "
+                    "recognize, with nobody else in view. Say first which one it is; stay quiet while it plays (the "
+                    "result says how long it lasts).",
                     _object({"id": {"type": "string", "description": "The id from heard_sounds."}}, ["id"]),
                 ),
             ]
@@ -737,6 +772,7 @@ class ToolRunner:
             (name == "find_person" and self._seeker is None)
             or (name == "web_search" and self._searcher is None)
             or (name in ("heard_sounds", "play_heard_sound") and self._heard is None)
+            or (name == "house_diary" and self.companion is not None)
             or (name == "look_everywhere" and self._mosaic is None)
             or (name == "look_at_place" and self._elsewhere is None)
             or (name == "speaker_volume" and self._volume is None)
@@ -876,7 +912,31 @@ class ToolRunner:
         assert self._searcher is not None
         return ToolOutcome({"ok": True, "answer": self._searcher(string_arg(args, "query"))})
 
+    def _tool_house_diary(self, args: Dict[str, Any]) -> ToolOutcome:
+        from ..mind.house import HouseDiary
+
+        if not self._audience().only_household:
+            raise ConfigError("Your house diary is for the people of this place you recognize, with nobody else in view")
+        hours = number_arg(args, "hours", DIARY_HOURS)
+        if not 0 < hours <= 24 * 7:
+            raise ConfigError("hours must be between 0 and 168")
+        now = self.config.now()
+        since = now - timedelta(hours=hours)
+        diary = HouseDiary(self.config.camera_profile)
+        entries = [entry for entry in diary.entries() if parse_instant(entry["at"], diary.path) >= since]
+        notes = [
+            {
+                "when": entry["at"][11:16] if entry["at"][:10] == now.date().isoformat() else entry["at"][:16].replace("T", " "),
+                "kind": entry.get("kind", "note"),
+                "text": entry["text"],
+            }
+            for entry in entries
+        ]
+        return ToolOutcome({"ok": True, "notes": notes[-DIARY_LIST_LIMIT:], "count": len(notes)})
+
     def _tool_heard_sounds(self, args: Dict[str, Any]) -> ToolOutcome:
+        if not self._audience().only_household:
+            raise ConfigError("The noises you kept are for the people of this place you recognize, with nobody else in view")
         hours = number_arg(args, "hours", HEARD_HOURS)
         if not 0 < hours <= 24 * 7:
             raise ConfigError("hours must be between 0 and 168")
@@ -893,6 +953,13 @@ class ToolRunner:
         return ToolOutcome({"ok": True, "sounds": sounds[-HEARD_LIST_LIMIT:], "count": len(sounds)})
 
     def _tool_play_heard_sound(self, args: Dict[str, Any]) -> ToolOutcome:
+        if not self._audience().only_household:
+            # A noise kept at night can hold the voices of the house: not for a stranger, nor for anyone the pet
+            # cannot tell apart (with recognition off, the owner plays them on the computer).
+            raise ConfigError(
+                "Kept recordings can hold the voices of the house: only people of this place you recognize, with "
+                "nobody else in view, may hear them"
+            )
         entry = self._heard.get(string_arg(args, "id"))
         pcm, rate = self._heard.pcm(entry)
         samples = pcm16_samples(pcm)
@@ -906,8 +973,8 @@ class ToolRunner:
     def _owner_only(self, what: str, present: bool = False, pin_first: bool = True) -> None:
         """Other rooms and other places, and who is in each: for the owner, recognized alone when the conversation
         opened, and never while someone the pet does not know is in view. The other rooms also once the owner
-        walked out of view (that is when the pet looks for them); another place (``present``) only while the
-        owner is recognized in view: someone else of the house who stayed may not reach it. With a PIN set
+        walked out of view (that is when the pet looks for them), though not while someone else of the house
+        stayed in view without them; another place (``present``) only while the owner is recognized in view. With a PIN set
         (``pin_first``), only once the owner said it in this conversation: a face can be a photo or a video."""
         opener = self._opened_with.speaker
         if opener is None or opener.role != "owner":
@@ -915,7 +982,9 @@ class ToolRunner:
         audience = self._audience()
         if audience.guests or audience.unclear:
             raise ConfigError(f"Someone you do not recognize is in view: {what} is not for them")
-        if present and not any(person.role == "owner" for person in audience.known):
+        owner_in_view = any(person.role == "owner" for person in audience.known)
+        if (present or audience.known) and not owner_in_view:
+            # Someone of the house who stayed when the owner walked away is not the owner.
             raise ConfigError(f"You do not see your owner now: {what} is for them, so ask them to face you")
         if pin_first:
             # Read now: a PIN set, changed or cleared while the pet runs counts at once.
@@ -1045,7 +1114,7 @@ class ToolRunner:
         except TOOL_ERRORS:
             raise
         except _onvif_errors() as exc:
-            raise RuntimeError(mask_secret(f"The head did not move: {exc}")) from exc
+            raise RuntimeError(mask_secret(f"The head did not move: {exc}", self.config.secret_values())) from exc
 
     def _move_head_filled(self, action: Callable[[], Any]) -> None:
         """A head movement the model waits for, with a soft little sound now and then while it lasts and the pet

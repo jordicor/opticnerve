@@ -207,13 +207,13 @@ class VoiceArbiter:
     def carry_on(self, name: str, room: str, session: Any) -> Optional[Tuple[str, List[Line]]]:
         """A conversation opens at ``name`` (in ``room``) with whom ``session.audience`` says: the conversation
         another camera of the place has with the same person moves here (module docstring). (Its room, what was
-        said there) when one did, else None. A session needs ``audience``, said(), called_by_name() (blocking,
-        asked only when it decides) and hand_off(room).
+        said there) when one did, else None. A session needs ``audience``, ``audiences``, said(), called_by_name()
+        (blocking, asked only when it decides) and hand_off(room).
 
         The same person, in this order: the same enrolled person recognized at both (never two different
         ones); the one whose voice this camera took from that conversation (that very conversation, by its
         hold); the pet's name said here, when exactly one conversation of the place recognized nobody. What was
-        said there moves only to whom may hear every person recognized there."""
+        said there moves only to whom may hear every person recognized there at any moment of it."""
         audience = session.audience
         here = _speaker(audience)
         with self._cond:
@@ -222,8 +222,9 @@ class VoiceArbiter:
             self._conversations[name] = _Open(name, room, session, self._talking.get(name))
 
         def may_carry(entry: _Open) -> bool:
-            there = entry.session.audience
-            whose = [person.id for person in there.known] or [None]
+            # Who walked away from that camera still said things there.
+            seen = [*entry.session.audiences, entry.session.audience]
+            whose = sorted({person.id for there in seen for person in there.known}) or [None]
             return all(audience.may_hear(person) for person in whose)
 
         def other_person(entry: _Open) -> bool:

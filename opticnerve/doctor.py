@@ -29,6 +29,7 @@ from .config import ELEVENLABS_VOICE_ID_RE, STT_BACKENDS, Config, tapo_source_se
 from .discovery import is_valid_host
 from .errors import ConfigError
 from .gestures import GESTURES_FILE, load_gestures
+from .launcher import cli_name
 from .media import probe
 from .personas import Persona, load_persona, pet_name
 from .proc import chocolatey_shim, chocolatey_shim_fix, uv_sync_hint
@@ -44,14 +45,22 @@ MIN_PYTHON = (3, 11)
 TCP_TIMEOUT_SECONDS = 3.0
 HTTP_TIMEOUT_SECONDS = 5.0
 GO2RTC_VERSION_TIMEOUT_SECONDS = 10
-SETUP_FIX = "opticnerve setup"
 CAMERA_ACCOUNT = (
     "the Camera Account from the Tapo app (camera -> Settings -> Advanced Settings -> Camera Account), not your TP-Link login"
 )
-NETWORK_FIX = (
-    "Check OPTICNERVE_HOST is the camera's current IP (Tapo app -> camera -> Settings -> Device Info, "
-    "or: opticnerve discover) and that this computer is on the same network or VPN"
-)
+
+
+def setup_fix() -> str:
+    return f"{cli_name()} setup"
+
+
+def network_fix() -> str:
+    return (
+        "Check OPTICNERVE_HOST is the camera's current IP (Tapo app -> camera -> Settings -> Device Info, "
+        f"or: {cli_name()} discover) and that this computer is on the same network or VPN"
+    )
+
+
 CONFIG_CHECK_IDS = ("camera", "persona", "speech", "go2rtc-bin", "speaker", "stt")
 CAMERA_LIVE_IDS = ("rtsp-port", "onvif-port", "rtsp", "onvif")
 SERVICE_LIVE_IDS = ("go2rtc-api", "elevenlabs", "ollama", "stt-health")
@@ -141,9 +150,9 @@ def check_home() -> Check:
     home = paths.home()
     env = paths.env_file()
     if not home.is_dir():
-        return check("home", "warn", f"Bridge home {home} does not exist yet", SETUP_FIX)
+        return check("home", "warn", f"Bridge home {home} does not exist yet", setup_fix())
     if not env.is_file():
-        return check("home", "warn", f"No .env in the bridge home {home}", SETUP_FIX)
+        return check("home", "warn", f"No .env in the bridge home {home}", setup_fix())
     if os.name == "posix" and (home.stat().st_mode | env.stat().st_mode) & 0o077:
         return check(
             "home",
@@ -180,7 +189,7 @@ def check_camera(config: Config) -> Check:
         fix = f"Complete camera profile '{config.camera_profile}' in {paths.cameras_file()} (host, user, password_file)"
     else:
         where = str(paths.env_file())
-        fix = SETUP_FIX
+        fix = setup_fix()
     fields = (
         ("OPTICNERVE_HOST", config.host),
         ("OPTICNERVE_CAMERA_USER", config.camera_user),
@@ -214,7 +223,7 @@ def check_persona(config: Config, gestures: Optional[Dict[str, Any]]) -> Tuple[C
         persona = load_persona(config.persona)
     except ConfigError as exc:
         return check(
-            "persona", "fail", str(exc), "Set OPTICNERVE_PERSONA to an available persona (opticnerve persona-list)"
+            "persona", "fail", str(exc), f"Set OPTICNERVE_PERSONA to an available persona ({cli_name()} persona-list)"
         ), None
     try:
         persona.prompt(config.language, "")
@@ -244,7 +253,7 @@ def check_persona(config: Config, gestures: Optional[Dict[str, Any]]) -> Tuple[C
             "persona",
             "fail",
             "; ".join(problems),
-            f"Edit {persona.folder / 'persona.json'}: gestures from 'opticnerve gesture-list', "
+            f"Edit {persona.folder / 'persona.json'}: gestures from '{cli_name()} gesture-list', "
             f"sounds from: {', '.join(sound_names)}",
         ), persona
     return check(
@@ -281,7 +290,7 @@ def check_speech(config: Config, persona: Optional[Persona]) -> Check:
             "speech",
             "fail",
             f"OPTICNERVE_SPEECH=voice needs {' and '.join(missing)}",
-            f"Set {' and '.join(missing)} in {paths.env_file()} (pick a voice: opticnerve voices --remote), "
+            f"Set {' and '.join(missing)} in {paths.env_file()} (pick a voice: {cli_name()} voices --remote), "
             "or set OPTICNERVE_SPEECH=babble",
         )
     for name, value in (
@@ -293,7 +302,7 @@ def check_speech(config: Config, persona: Optional[Persona]) -> Check:
                 "speech",
                 "fail",
                 f"{name} must be a 20-character ElevenLabs voice id, got {value!r}",
-                "Copy the voice id from: opticnerve voices --remote",
+                f"Copy the voice id from: {cli_name()} voices --remote",
             )
     alias = persona.voice if persona else "default"
     try:
@@ -329,12 +338,14 @@ def _go2rtc_version(binary: Path) -> Tuple[bool, str]:
 def check_go2rtc_binary(config: Config) -> Check:
     if config.go2rtc_bin:
         binary = paths.resolve_home_path(config.go2rtc_bin)
-        fix = "Point OPTICNERVE_GO2RTC_BIN to a go2rtc build for this OS and CPU, or clear it and run: opticnerve go2rtc install"
+        fix = (
+            f"Point OPTICNERVE_GO2RTC_BIN to a go2rtc build for this OS and CPU, or clear it and run: {cli_name()} go2rtc install"
+        )
         if not binary.is_file():
             return check("go2rtc-bin", "fail", f"OPTICNERVE_GO2RTC_BIN does not exist: {binary}", fix)
     else:
         binary = managed_go2rtc_binary()
-        fix = "opticnerve go2rtc install"
+        fix = f"{cli_name()} go2rtc install"
         if not binary.is_file():
             return check("go2rtc-bin", "warn", f"go2rtc is not installed ({binary}); the camera speaker needs it", fix)
     runs, detail = _go2rtc_version(binary)
@@ -358,7 +369,7 @@ def check_speaker(config: Config) -> Check:
             "warn",
             "No OPTICNERVE_CLOUD_PASSWORD, so the camera speaker stays silent: Tapo's two-way audio only works "
             "through its own protocol, protected by your TP-Link account password",
-            f"{SETUP_FIX} (it asks for it), or: opticnerve secrets set OPTICNERVE_CLOUD_PASSWORD",
+            f"{setup_fix()} (it asks for it), or: {cli_name()} secrets set OPTICNERVE_CLOUD_PASSWORD",
         )
     try:
         secret = tapo_source_secret(config.tapo_cloud_password, config.go2rtc_tapo_auth)
@@ -390,7 +401,7 @@ def check_stt(config: Config) -> Check:
     if backend == "local-whisper":
         profile = config.whisper_profile
         if not profile or _missing_modules(("faster_whisper",)):
-            return check("stt", "fail", "Local Whisper is not set up", "Run 'opticnerve setup --hearing'")
+            return check("stt", "fail", "Local Whisper is not set up", f"Run '{cli_name()} setup --hearing'")
         return check("stt", "ok", f"Local Whisper {profile.model} on {profile.device} ({profile.compute_type}){fallback}")
     if backend == "local-http":
         if not config.stt_url:
@@ -398,7 +409,7 @@ def check_stt(config: Config) -> Check:
                 "stt",
                 "warn",
                 "Hearing is off: the local-http STT backend needs OPTICNERVE_STT_URL",
-                "Run 'opticnerve setup --hearing' to use this computer's CPU or GPU, "
+                f"Run '{cli_name()} setup --hearing' to use this computer's CPU or GPU, "
                 "a transcription server on your network, or a cloud provider",
             )
         if urlparse(config.stt_url).scheme not in {"http", "https"}:
@@ -489,7 +500,7 @@ def check_tcp(check_id: str, label: str, host: str, port: int) -> Check:
         with socket.create_connection((host, port), timeout=TCP_TIMEOUT_SECONDS):
             pass
     except OSError as exc:
-        return check(check_id, "fail", f"Cannot reach the camera {label} port {host}:{port} ({exc})", NETWORK_FIX)
+        return check(check_id, "fail", f"Cannot reach the camera {label} port {host}:{port} ({exc})", network_fix())
     return check(check_id, "ok", f"{host}:{port} accepts connections")
 
 
@@ -510,9 +521,9 @@ def check_rtsp(config: Config) -> Check:
     except Exception as exc:
         text = str(exc)
         if _looks_unauthorized(text):
-            fix = f"Use {CAMERA_ACCOUNT} as OPTICNERVE_CAMERA_USER and OPTICNERVE_CAMERA_PASSWORD: {SETUP_FIX}"
+            fix = f"Use {CAMERA_ACCOUNT} as OPTICNERVE_CAMERA_USER and OPTICNERVE_CAMERA_PASSWORD: {setup_fix()}"
         else:
-            fix = f"Check the camera is online and OPTICNERVE_RTSP_STREAM ({config.rtsp_stream}) exists; {NETWORK_FIX}"
+            fix = f"Check the camera is online and OPTICNERVE_RTSP_STREAM ({config.rtsp_stream}) exists; {network_fix()}"
         return check("rtsp", "fail", f"ffprobe could not open {config.masked_rtsp_url()}: {text}", fix)
     return check("rtsp", "ok", f"{config.rtsp_stream}: {describe_streams(info)}")
 
@@ -523,7 +534,7 @@ def check_onvif(config: Config) -> Check:
     except Exception as exc:
         text = f"{type(exc).__name__}: {exc}"
         if _looks_unauthorized(text):
-            fix = f"Use {CAMERA_ACCOUNT} as OPTICNERVE_CAMERA_USER and OPTICNERVE_CAMERA_PASSWORD: {SETUP_FIX}"
+            fix = f"Use {CAMERA_ACCOUNT} as OPTICNERVE_CAMERA_USER and OPTICNERVE_CAMERA_PASSWORD: {setup_fix()}"
         else:
             fix = (
                 f"Check OPTICNERVE_ONVIF_PORT ({config.onvif_port}; Tapo uses 2020). The Tapo app may turn off "
@@ -565,7 +576,7 @@ def check_go2rtc_api(config: Config) -> Check:
     from .devices import speaker_config
 
     config = speaker_config(config)
-    restart = "opticnerve go2rtc stop, then opticnerve go2rtc start"
+    restart = f"{cli_name()} go2rtc stop, then {cli_name()} go2rtc start"
     try:
         auth = go2rtc_auth(config)
         info = _get_json(f"{config.go2rtc_url}/api", auth=auth)
@@ -582,7 +593,7 @@ def check_go2rtc_api(config: Config) -> Check:
             "go2rtc-api",
             "warn",
             f"go2rtc is not reachable at {config.go2rtc_url} ({_describe_error(exc)}); the camera speaker needs it",
-            "opticnerve go2rtc start",
+            f"{cli_name()} go2rtc start",
         )
     version = info.get("version", "?") if isinstance(info, dict) else "?"
     if not isinstance(streams, dict) or config.go2rtc_stream not in streams:
@@ -669,7 +680,7 @@ def check_stt_health(config: Config) -> Check:
             return check(
                 "stt-health",
                 "skip",
-                "This server does not expose a health endpoint. Check it with 'opticnerve stt-check --audio FILE'.",
+                f"This server does not expose a health endpoint. Check it with '{cli_name()} stt-check --audio FILE'.",
             )
         return check("stt-health", "warn", f"The STT health check failed: {_describe_error(exc)}", "Check OPTICNERVE_STT_URL")
     except Exception as exc:
@@ -677,7 +688,7 @@ def check_stt_health(config: Config) -> Check:
             "stt-health",
             "warn",
             f"The STT server at {url} does not answer ({_describe_error(exc)}); hearing will not work",
-            f"Start it on the STT computer: opticnerve stt-server (needs: {uv_sync_hint('stt-server')}), or fix OPTICNERVE_STT_URL",
+            f"Start it on the STT computer: {cli_name()} stt-server (needs: {uv_sync_hint('stt-server')}), or fix OPTICNERVE_STT_URL",
         )
     model = body.get("model") if isinstance(body, dict) else None
     return check("stt-health", "ok", f"STT server healthy at {url}" + (f" (model {model})" if model else ""))
@@ -734,5 +745,5 @@ def format_report(report: Dict[str, Any], live: bool) -> str:
     summary = report["summary"]
     lines.append(f"{summary['ok']} ok, {summary['warn']} warn, {summary['fail']} fail, {summary['skip']} skipped")
     if not live:
-        lines.append("Run 'opticnerve doctor --live' to also test the camera and services over the network.")
+        lines.append(f"Run '{cli_name()} doctor --live' to also test the camera and services over the network.")
     return "\n".join(lines)

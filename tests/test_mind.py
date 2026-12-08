@@ -16,12 +16,13 @@ from opticnerve import ptz as ptz_module
 from opticnerve.body import RecordingBody
 from opticnerve.config import Config
 from opticnerve.errors import ConfigError
-from opticnerve.live import NIGHT_SLEEP_RULES, live_rules
+from opticnerve.live import WATCH_SLEEP_RULES, live_rules
 from opticnerve.mind import house
 from opticnerve.mind.arrival import arrive
 from opticnerve.mind.camera_model import C210
 from opticnerve.mind.house import HouseDiary, HouseMap, zone_of
 from opticnerve.mind.loop import (
+    DAY_LOOK_SPEED,
     MIND_PRIORITY,
     MUTED_NOTE,
     SEEK_PRIORITY,
@@ -39,6 +40,7 @@ from opticnerve.pet.faces import Face, Sighting
 from opticnerve.pet.rules import Step, load_rules
 from opticnerve.pet.senses import Event
 from opticnerve.ptz import MoveInterrupted, PtzSession, position_degrees
+from opticnerve.realtime import VisionState
 from opticnerve.voice import spoken_text
 from tests.helpers import CAMERA_ENV, temp_home
 
@@ -320,6 +322,14 @@ class EnginePerformTests(MindTestCase):
 
 
 class HouseTests(MindTestCase):
+    def test_the_house_prompt_speaks_in_the_degrees_of_its_own_head(self):
+        from opticnerve.mind.camera_model import C200
+        from opticnerve.mind.house import house_prompt
+
+        # A C200's +pan looks the other way: its degrees have the sign the mind's situation gives them.
+        self.assertIn("about -85 and 0 degrees", house_prompt((0.5, 0.0), C200, HouseMap(""), HouseDiary("")))
+        self.assertIn("about 85 and 0 degrees", house_prompt((0.5, 0.0), C210, HouseMap(""), HouseDiary("")))
+
     def test_the_map_keeps_notes_and_interest_by_zone_and_only_eye_level_is_unexplored(self):
         house_map = HouseMap("")
         self.assertEqual(len(house_map.unexplored()), house.PAN_ZONES)
@@ -554,6 +564,10 @@ class FakeEngine:
         self.present = present
         self.performed: List[Any] = []
         self.kinds: List[str] = []
+        self.stopped = False
+
+    def stop(self):
+        self.stopped = True
 
     def conditions(self):
         return {"present": self.present}
@@ -578,7 +592,19 @@ class FakeEngine:
 
 class InnerMindTests(MindTestCase):
     def mind(
-        self, answers, frames, wall, present=False, state="idle", call=None, greet=False, faces_at=(), in_view=False, muted=False
+        self,
+        answers,
+        frames,
+        wall,
+        present=False,
+        state="idle",
+        call=None,
+        greet=False,
+        faces_at=(),
+        in_view=False,
+        muted=False,
+        vision=None,
+        household=lambda: True,
     ):
         body = RecordingBody(self.config, time_scale=0.0)
         watch = FakeWatch(body, faces_at, in_view)
@@ -596,9 +622,10 @@ class InnerMindTests(MindTestCase):
             greet=greet,
             watch=watch,
             muted=muted,
+            vision=vision,
         )
         engine = FakeEngine(body, state=state, present=present)
-        mind.attach(engine, call=call)
+        mind.attach(engine, call=call, household=household)
         return mind, brain, engine, body, records, clock
 
     def test_a_muted_mind_never_speaks_nor_plays_a_sound_and_hears_that_it_was_called(self):
@@ -619,11 +646,58 @@ class InnerMindTests(MindTestCase):
         # An emotion is only its gesture there: the muted body leaves its sound out.
         self.assertEqual(engine.performed[-1][1], [Step("express", "happy")])
 
+    def test_a_detail_inspection_holds_the_head_with_the_speed_of_a_look(self):
+        pocket = {"usb_video_device": "cam", "video_source": "webcam:cam", "audio_source": "mic:cam"}
+        self.config = dataclasses.replace(self.config, camera_model="POCKET3", **pocket)
+        frame = jpeg(np.full((90, 160, 3), 110, np.uint8))
+        detail = {"see": "", "action": {"type": "inspect_detail", "factor": 2}, "why": ""}
+        mind, _, engine, body, records, _ = self.mind([detail], [frame], MORNING)
+        body.inspect_detail = lambda factor: b"detail"  # no USB camera here
+        mind.turn("timer")
+        self.assertEqual(engine.performed[-1][1][0].value["speed"], DAY_LOOK_SPEED)
+        self.assertEqual([record["result"] for record in records if record["type"] == "mind"], ["done"])
+
+    def test_image_sharing_off_keeps_the_mind_from_looking(self):
+        frame = jpeg(np.full((90, 160, 3), 110, np.uint8))
+        closed = VisionState("off")
+        mind, brain, _, _, records, _ = self.mind([], [frame], MORNING, vision=closed)
+        self.assertFalse(mind.turn("timer"))
+        self.assertEqual((brain.situations, records[-1]["vision"]), ([], "off"))
+
+        closing = VisionState("on-demand")
+
+        def frames():
+            closing.set_enabled(False)  # "close your eyes" while the frame is taken
+            yield frame
+
+        mind, brain, _, _, records, _ = self.mind([], frames(), MORNING, vision=closing)
+        self.assertFalse(mind.turn("timer"))
+        self.assertEqual((brain.situations, records[-1]["vision"]), ([], "turned off"))
+        # Nor does it look for anyone to greet.
+        cues, call = self.caller()
+        mind, _, engine, _, records, _ = self.mind([], [], MORNING, vision=VisionState("off"), call=call, greet=True)
+        mind.greet()
+        self.assertEqual((cues, engine.performed), ([], []))
+        self.assertIn("image sharing is off", records[-1]["result"])
+        # Eyes closed after the turn looked: a talk that would look for someone first does not.
+        talking = VisionState("on-demand")
+
+        def think(*_: Any) -> str:
+            talking.set_enabled(False)
+            return json.dumps({"see": "", "action": {"type": "talk", "about": "Hola"}, "why": ""})
+
+        mind, brain, engine, _, records, _ = self.mind([], [frame], MORNING, vision=talking, call=call, present=True)
+        brain.think = think
+        mind.turn("timer")
+        self.assertEqual((cues, engine.performed), ([], []))
+        self.assertIn("image sharing was turned off", [r for r in records if r["type"] == "mind"][0]["result"])
+
     def caller(self, status: str = "opening"):
         cues: List[str] = []
 
-        def call(cue: str) -> str:
-            cues.append(cue)
+        def call(cue: str, household: str = "") -> str:
+            # What only the household may hear comes apart: the conversation adds it if they still are.
+            cues.append(cue + (f" HOUSEHOLD:{household}" if household else ""))
             return status
 
         return cues, call
@@ -701,10 +775,40 @@ class InnerMindTests(MindTestCase):
         mind.greet()
         self.assertEqual([name for name, _, _ in engine.performed], ["mind-face"], "in view: no sweep")
         self.assertIn("Greet them", cues[0])
-        self.assertIn("during the night", cues[0])
+        self.assertIn("HOUSEHOLD: [Then tell them in one or two sentences what you noticed during the night", cues[0])
         self.assertEqual(records[-1]["type"], "mind_greet")
         self.assertTrue(records[-1]["result"].startswith("done"))
         self.assertEqual(mind.diary.recent(1)[0]["kind"], "morning")
+
+    def test_the_night_is_told_only_to_people_of_the_house(self):
+        frame = jpeg(np.full((90, 160, 3), 110, np.uint8))
+        cues, call = self.caller()
+        mind, _, _, _, _, _ = self.mind([], [frame], MORNING, call=call, greet=True, in_view=True, household=lambda: False)
+        mind.greet()
+        self.assertIn("Greet them", cues[0])
+        self.assertNotIn("during the night", cues[0])
+        self.assertEqual([entry for entry in mind.diary.entries() if entry["kind"] == "morning"], [])
+        rest = {"see": "", "action": {"type": "rest"}, "why": ""}
+        mind, brain, _, _, _, _ = self.mind([rest], [frame], MORNING, present=True, household=lambda: False)
+        mind.turn("timer")
+        self.assertNotIn("night_summary", brain.situations[0])
+        # Someone of the house was in view when the turn began, a guest is when the conversation would open.
+        answers = iter([True, False])
+        talk = {"see": "", "action": {"type": "talk", "about": "Cuéntale la noche", "in_view": True}, "why": ""}
+        cues, call = self.caller()
+        mind, brain, _, _, records, _ = self.mind(
+            [talk], [frame], MORNING, call=call, present=True, household=lambda: next(answers)
+        )
+        mind.turn("timer")
+        self.assertIn("night_summary", brain.situations[0])
+        self.assertEqual(cues, [])
+        self.assertIn("nobody of the house is in view", [r for r in records if r["type"] == "mind"][0]["result"])
+        answers = iter([True, False])
+        say = {"see": "", "action": {"type": "say", "text": "Esta noche se encendió la luz"}, "why": ""}
+        mind, _, engine, _, records, _ = self.mind([say], [frame], MORNING, present=True, household=lambda: next(answers))
+        mind.turn("timer")
+        self.assertEqual(engine.performed, [], "not said aloud to a guest")
+        self.assertIn("nobody of the house is in view", [r for r in records if r["type"] == "mind"][0]["result"])
 
     def test_greet_needs_conversations_and_stays_silent_at_night(self):
         mind, _, _, _, records, _ = self.mind([], [], NIGHT, greet=True)
@@ -787,6 +891,17 @@ class InnerMindTests(MindTestCase):
         self.assertNotIn("night_summary", brain.situations[3])
         self.assertFalse(brain.situations[3]["can_speak"])
 
+    def test_the_night_summary_covers_the_whole_night_and_who_was_in_view(self):
+        mind, _, _, _, _, _ = self.mind([], [], MORNING)
+        yesterday = datetime(2026, 11, 18, 22, 0, tzinfo=timezone.utc)
+        mind.diary.append("before quiet hours", yesterday, kind="note")
+        mind.diary.append("someone in view during a look", datetime(2026, 11, 18, 23, 40, tzinfo=timezone.utc), kind="presence")
+        mind.diary.append("a door opened", datetime(2026, 11, 19, 3, 12, tzinfo=timezone.utc), kind="note")
+        summary = mind._night_summary(MORNING)
+        self.assertEqual(summary["in_view"], [{"at": "23:40", "text": "someone in view during a look"}])
+        self.assertEqual(summary["times_in_view"], 1)
+        self.assertEqual(summary["notes"], [{"at": "03:12", "text": "a door opened"}], "the evening before is not the night")
+
     def test_a_sleeping_or_paused_pet_skips_the_turn_without_asking_the_brain(self):
         mind, brain, _, _, records, _ = self.mind([], [], NIGHT, state="sleeping")
         self.assertFalse(mind.turn("timer"))
@@ -809,8 +924,8 @@ class InnerMindTests(MindTestCase):
             mind.observe_event(Event("light", 0.0, {}))
         self.assertEqual(mind._urgent, "light")
 
-    def test_the_loop_gives_up_after_repeated_brain_failures(self):
-        mind, _, _, _, records, _ = self.mind([], [], NIGHT)
+    def test_repeated_failures_stop_the_whole_run(self):
+        mind, _, engine, _, records, _ = self.mind([], [], NIGHT)
         mind._frame = lambda: (_ for _ in ()).throw(RuntimeError("camera unreachable"))
         with (
             patch("opticnerve.mind.loop.NIGHT_INTERVAL_SECONDS", 0),
@@ -818,10 +933,11 @@ class InnerMindTests(MindTestCase):
             patch("opticnerve.mind.loop.MIN_GAP_SECONDS", 0.0),
         ):
             mind.start()
-            mind.join(10)
+            with self.assertRaisesRegex(RuntimeError, "failed 3 times in a row"):
+                mind.join(10)
         self.assertEqual([r["type"] for r in records].count("mind_error"), 3)
         self.assertEqual(records[-1]["type"], "mind_stopped")
-        self.assertIsNotNone(mind.error)
+        self.assertTrue(engine.stopped, "a guardian that no longer looks ends the run")
 
 
 class SeekTests(unittest.TestCase):
@@ -906,6 +1022,12 @@ class ArrivalTests(MindTestCase):
         self.assertEqual(body.actions[0]["sound"], "arrive")
         self.assertEqual(kinds[-1], "express")
 
+    def test_a_persona_without_a_happy_face_arrives_and_keeps_its_calm(self):
+        body = RecordingBody(dataclasses.replace(self.config, persona="serious"), time_scale=0.0)
+        arrive(body, "ritual", quiet=False)
+        kinds = [action["action"] for action in body.actions]
+        self.assertEqual(kinds, ["sound", "look_at", "look_at", "look_at"])
+
     def test_none_does_nothing(self):
         body = RecordingBody(self.config, time_scale=0.0)
         self.assertEqual(arrive(body, "none", quiet=False)["mode"], "none")
@@ -915,12 +1037,14 @@ class ArrivalTests(MindTestCase):
 
 
 class LiveRulesTests(MindTestCase):
-    def test_keeping_watch_drops_the_night_sleep_rules(self):
+    def test_keeping_watch_drops_every_sleep_rule(self):
         rules = load_rules(self.config)
         kept, replaced = live_rules(rules, keep_watch=True)
-        self.assertTrue(set(NIGHT_SLEEP_RULES) <= set(replaced))
-        self.assertFalse({rule.name for rule in kept.rules} & set(NIGHT_SLEEP_RULES))
-        self.assertTrue({rule.name for rule in live_rules(rules)[0].rules} >= set(NIGHT_SLEEP_RULES))
+        # Named here, not read from the constant: a sleep rule dropped from it fails this test.
+        self.assertEqual(set(WATCH_SLEEP_RULES), {"sleep-quiet-hours", "sleep-dark", "sleep-tired", "sleep-bored"})
+        self.assertTrue(set(WATCH_SLEEP_RULES) <= set(replaced))
+        self.assertFalse({rule.name for rule in kept.rules} & set(WATCH_SLEEP_RULES))
+        self.assertTrue({rule.name for rule in live_rules(rules)[0].rules} >= set(WATCH_SLEEP_RULES))
 
 
 class BrainTests(MindTestCase):
@@ -1007,6 +1131,13 @@ class GuardianPersonaTests(MindTestCase):
             self.assertNotIn("{gestures}", text)
             self.assertIn("unexplored_zones", text)
             self.assertIn("pan +1 es el extremo izquierdo" if language == "es" else "pan +1 is far left", text)
+
+    def test_the_product_instructions_reach_the_mind(self):
+        from opticnerve.mind.loop import load_catalog, mind_instructions
+
+        config = dataclasses.replace(self.config, product_instructions="Never promise security guarantees.")
+        self.assertTrue(mind_instructions(config, load_catalog(config)).endswith("Never promise security guarantees."))
+        self.assertNotIn("Never promise", mind_instructions(self.config, load_catalog(self.config)))
 
 
 def scene_jpeg(with_sofa: bool = True, gray: bool = False) -> bytes:
@@ -1115,7 +1246,7 @@ class PanoramaMindTests(MindTestCase):
 
         return label
 
-    def mind(self, answers, frames, wall, engine=None, present=False, still_camera=None):
+    def mind(self, answers, frames, wall, engine=None, present=False, still_camera=None, vision=None):
         body = RecordingBody(self.config, time_scale=0.0)
         brain = FakeBrain(answers)
         records: List[Dict[str, Any]] = []
@@ -1132,6 +1263,7 @@ class PanoramaMindTests(MindTestCase):
             panorama=self.panorama,
             labeler=self.labeler,
             still_camera=None if still_camera is None else (lambda: still_camera(body)),
+            vision=vision,
         )
         engine = engine(body) if engine is not None else FakeEngine(body, present=present)
         mind.attach(engine)
@@ -1284,6 +1416,28 @@ class PanoramaMindTests(MindTestCase):
         self.assertTrue(self.results(records)[1].startswith("done: 1 places mapped, night panorama kept"))
         self.assertEqual({step.value["speed"] for step in engine.performed[0][1]}, {0.15}, "slow in quiet hours")
         self.assertEqual(self.panorama.references(), {"day": None, "night": "2026-11-19T03:00+00:00"})
+
+    def test_eyes_closed_while_the_stops_are_labeled_send_no_more_and_keep_nothing(self):
+        from opticnerve.mind.panorama import LABEL_WORKERS
+
+        vision = VisionState("on-demand")
+        labeler = self.labeler
+
+        def closing():
+            label = labeler()
+
+            def first(data: bytes):
+                vision.set_enabled(False)  # "close your eyes" while the first stops are labeled
+                return label(data)
+
+            return first
+
+        self.labeler = closing
+        mind, _, _, _, records, _ = self.mind([self.act("scan")], [scene_jpeg()], MORNING, vision=vision)
+        mind.turn("timer")
+        self.assertEqual(self.results(records)[0], "not done: image sharing was turned off: no pictures now")
+        self.assertLessEqual(len(self.labeled), LABEL_WORKERS, "only the stops already on their way were sent")
+        self.assertFalse(self.panorama.exists)
 
     def test_a_skipped_look_ends_the_scan_without_keeping_anything(self):
         mind, _, engine, _, records, _ = self.mind(

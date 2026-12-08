@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,6 +13,9 @@ from .config import validate_elevenlabs_voice_ids
 from .errors import ConfigError
 
 ENTRY_COMMANDS = {"recording": "companion", "home": "live"}
+# The colors a product gives its home panel (opticnerve/panel): the accent and the ink drawn on it.
+PANEL_THEME_KEYS = {"accent", "accent_ink"}
+HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 
 
 @dataclass(frozen=True)
@@ -29,6 +33,9 @@ class ProductProfile:
     # The languages of the app's screens, as English names with English first; given with help, which mentions them.
     app_languages: tuple[str, ...] = ()
     elevenlabs_voice_ids: dict[str, str] = field(default_factory=dict)
+    # A home product with its own panel: {"theme": {"accent": "#rrggbb", "accent_ink": "#rrggbb"}}.
+    # Its start command serves the panel (live --panel) unless told not to.
+    panel: dict[str, dict[str, str]] | None = None
 
     @property
     def entry_command(self) -> str:
@@ -55,6 +62,19 @@ class ProductProfile:
             ):
                 raise ConfigError(f"Invalid product profile: {path}: app_languages are distinct names, English first")
             data["app_languages"] = tuple(languages)
+        panel = data.get("panel")
+        if panel is not None:
+            theme = panel.get("theme") if isinstance(panel, dict) and set(panel) == {"theme"} else None
+            if (
+                not isinstance(theme, dict)
+                or set(theme) != PANEL_THEME_KEYS
+                or not all(isinstance(value, str) and HEX_COLOR.fullmatch(value) for value in theme.values())
+            ):
+                raise ConfigError(
+                    f"Invalid product profile: {path}: panel has only a theme: accent and accent_ink as #rrggbb colors"
+                )
+            if data["toolset"] != "home":
+                raise ConfigError(f"Invalid product profile: {path}: only a home product has a panel")
         profile = cls(**data)
         if profile.help is not None and not profile.help.is_dir():
             raise ConfigError(f"{profile.name}'s help folder is missing: {profile.help}. Reinstall the product.")

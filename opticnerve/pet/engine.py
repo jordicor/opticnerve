@@ -31,6 +31,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ from .. import paths
 from ..config import Config
 from ..errors import ConfigError
 from ..expressions import resolve_emotion
+from ..launcher import cli_name
 from ..memory import owner_name
 from ..personas import active_persona, pet_name
 from ..proc import computer_time
@@ -270,7 +272,7 @@ def check_speech_ready(config: Config, rules: RuleSet, pet: str) -> None:
     used |= {step.value for steps in rules.sequences.values() for step in steps if step.action == "phrase"}
     missing = sorted(name for name in used if not phrase_is_cached(config, name))
     if missing:
-        raise ConfigError(f"Phrases not cached for this voice: {', '.join(missing)}. Run: opticnerve phrase-build")
+        raise ConfigError(f"Phrases not cached for this voice: {', '.join(missing)}. Run: {cli_name()} phrase-build")
     for text in sorted({step.value for rule in rules.rules for step in rule.actions if step.action == "say"}):
         line = fill_say_text(text, pet)
         if line is not None:
@@ -300,6 +302,8 @@ class PetEngine:
         tick_seconds: float = TICK_SECONDS,
         wake_request_file: Optional[Path] = None,
         on_event: Optional[Callable[[Event], None]] = None,
+        mode: Optional[Callable[[], str]] = None,
+        watch_rules: Optional[RuleSet] = None,
     ):
         if time_scale < 0:
             raise ConfigError(f"time_scale must be >= 0; got {time_scale}")
@@ -350,6 +354,11 @@ class PetEngine:
         self._mood = Mood(now)
         self._arbiter = Arbiter(rules.rules, self._rng)
         self._arbiter.arm_initial(now)
+        self._watch_arbiter = Arbiter(watch_rules.rules, self._rng) if watch_rules else self._arbiter
+        if watch_rules:
+            self._watch_arbiter.arm_initial(now)
+        self._mode = mode
+        self._steered = False
         self._budget = MotionBudget(config.pet_max_moves_per_hour)
         self._last_social = now
         self._last_mood_log = now
@@ -479,6 +488,8 @@ class PetEngine:
             raise ValueError(f"perform kind must be one of {', '.join(PERFORM_KINDS)}; got {kind!r}")
         rule = Rule(name=name, on=("mind",), actions=tuple(steps), kind=kind, priority=priority)
         with self._cond:
+            if self._steered:
+                return "busy"
             if self._closing:
                 return "closing"
             if self._state not in ("idle", "attentive"):
@@ -489,6 +500,21 @@ class PetEngine:
             self._log("rule", rule=name, trigger="mind", priority=priority, cooldown_s=0)
             self._start_locked(behavior)
         return behavior
+
+    @contextmanager
+    def steered(self):
+        """A person's turn takes precedence over a behavior, between motor steps."""
+        with self._cond:
+            self._steered = True
+            self._cancel_locked()
+        try:
+            if not self.wait_until_idle(WORKER_JOIN_SECONDS):
+                raise RuntimeError("The head did not finish its movement")
+            yield
+        finally:
+            with self._cond:
+                self._steered = False
+                self._cond.notify_all()
 
     def wait_until_idle(self, timeout: float = 10.0) -> bool:
         """True once no behavior is running or pending (for tests and controllers)."""
@@ -512,7 +538,8 @@ class PetEngine:
             quiet_hours=self._quiet_hours_text(),
             max_moves_per_hour=self._budget.limit,
         )
-        self._start_senses()
+        if not self._stop_requested.is_set():
+            self._start_senses()
 
     def run(self, duration: Optional[float] = None) -> Dict[str, Any]:
         """Start, loop until stop(), the duration, the end of every file source or a failure, then close."""
@@ -659,14 +686,15 @@ class PetEngine:
 
     def _evaluate(self, trigger: str, now: float, event: Optional[Event]) -> bool:
         with self._cond:
-            if self._closing:
+            if self._closing or self._steered:
                 return False
             busy = [b for b in (self._current, self._next) if b is not None and not b.cancel.is_set()]
             above = max((b.priority for b in busy), default=None)
-            rule = self._arbiter.choose(trigger, self._situation_locked(now, event), above)
+            arbiter = self._watch_arbiter if self._mode and self._mode() == "guardian" else self._arbiter
+            rule = arbiter.choose(trigger, self._situation_locked(now, event), above)
             if rule is None:
                 return False
-            cooldown = self._arbiter.arm(rule, now)
+            cooldown = arbiter.arm(rule, now)
             self._log("rule", rule=rule.name, trigger=trigger, priority=rule.priority, cooldown_s=round(cooldown, 1))
             self._start_locked(_Behavior(rule, trigger))
             return True
@@ -793,7 +821,7 @@ class PetEngine:
     def _run_step(self, behavior: _Behavior, step: Step) -> bool:
         """Run one step; False ends the behavior early (a wait_until_not condition cleared)."""
         action, value = step.action, step.value
-        quiet = self._quiet_now()
+        quiet = self._quiet_now() or bool(self._mode and self._mode() in ("guardian", "quiet", "privacy"))
         if action in ("sound", "phrase", "say"):
             if quiet:
                 return self._skip(behavior, step, "quiet_hours")
@@ -820,7 +848,8 @@ class PetEngine:
         if action == "wait_until_not":
             return not self._wait(behavior, step.timeout * self._time_scale, value)
         if action == "sleep":
-            self._enter_sleep()
+            if not self._enter_sleep(behavior):
+                return self._skip(behavior, step, "stopped")
             return self._done(behavior, step, {"state": "sleeping", "privacy": self._privacy_on})
         if action == "wake":
             self._leave_sleep()
@@ -897,13 +926,18 @@ class PetEngine:
                     return False
                 self._cond.wait(remaining)
 
-    def _enter_sleep(self) -> None:
+    def _enter_sleep(self, behavior: _Behavior) -> bool:
+        """Fall asleep once the good-night line ends, unless the behavior was stopped meanwhile (someone talked
+        to the pet: pause() holds the state, or it woke): False then."""
         # Let the good-night line finish before the camera may go dark.
         wait_for_speaker(self.body)
         with self._cond:
+            if behavior.cancel.is_set():
+                return False
             self._set_state_locked("sleeping", "sleep step")
         if self._privacy_sleep and self._quiet_now():
             self._enter_privacy()
+        return True
 
     def _leave_sleep(self) -> None:
         # Awake first: while privacy mode is being switched off (and the camera resumes),
@@ -1155,7 +1189,7 @@ def request_wake(camera_profile: str, timeout: float = WAKE_PICKUP_SECONDS) -> D
             camera = f"--camera {camera_profile}" if camera_profile else "no --camera profile"
             raise RuntimeError(
                 f"No running pet engine took the wake request within {timeout:g}s. "
-                f"Is 'opticnerve pet' running with this bridge home ({paths.home()}) and {camera}?"
+                f"Is '{cli_name()} pet' running with this bridge home ({paths.home()}) and {camera}?"
             )
         time.sleep(0.1)
     return {

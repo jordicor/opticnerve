@@ -30,6 +30,7 @@ from opticnerve.pet.faces import (
     face_direction,
     faces_from_rows,
     point_direction,
+    settled_frames,
     yaw_ratio,
 )
 from opticnerve.realtime import VisionState
@@ -119,6 +120,14 @@ class FakeKeyframes:
 
     def close(self) -> None:
         self.events.append(f"close {self.description}")
+
+
+class SettledFramesTests(unittest.TestCase):
+    def test_only_two_or_more_frames_taken_since_the_head_settled_are_looked_at(self):
+        frames = [(90.0, "before the turn"), (103.0, "first look"), (105.0, "second look")]
+        self.assertEqual(settled_frames(frames, still=1.0, now=106.0), [], "the stream still shows the turn")
+        self.assertEqual(settled_frames(frames[:2], still=5.0, now=104.0), [], "one look makes no one known")
+        self.assertEqual(settled_frames(frames, still=5.0, now=106.0), frames[1:], "nothing of before the turn")
 
 
 class KeyframeFeedTests(unittest.TestCase):
@@ -403,6 +412,9 @@ class AttentionTests(unittest.TestCase):
         self.assertFalse(name_mentioned("a machine", "Mochi"))
         self.assertTrue(name_mentioned("Mo, ven", "Mo"))
         self.assertFalse(name_mentioned("ma", "Mo"), "short names must match exactly")
+        self.assertTrue(name_mentioned("hey little bot, come here", "Little Bot"))
+        self.assertTrue(name_mentioned("hey littlebot", "Little Bot"))
+        self.assertFalse(name_mentioned("a little robot", "Little Bot"))
 
     def test_someone_facing_the_pet_or_saying_its_name_is_attention(self):
         watch = FaceWatch()
@@ -552,6 +564,21 @@ class ContextAndGazeTests(unittest.TestCase):
         watch.publish(Sighting(time.monotonic(), (partner,), (0.0, 0.0)))
         keeper._step()
         self.assertEqual(len(body.looks), 3, "a new conversation faces whoever talks")
+
+    def test_after_a_look_a_search_follows_whom_it_found_at_once(self):
+        body, watch = GestureBody(), FaceWatch()
+        keeper, clock = self.keeper(body, watch)
+        keeper.begin()
+        partner = Face(x=0.65, y=0.4, width=0.1, height=0.2, score=0.9, yaw_ratio=0.0)
+        watch.publish(Sighting(clock["now"], (partner,), (0.0, 0.0)))
+        keeper._step()
+        keeper.on_tool("look_at", {"pan": -0.4, "tilt": -0.8})
+        keeper.on_tool("find_person", {})
+        body.since = 3.0  # the search stopped the head a moment ago: no glance to wait out
+        watch.publish(Sighting(clock["now"] + 1.0, (partner,), (0.5, 0.0)))
+        looks = len(body.looks)
+        keeper._step()
+        self.assertEqual(len(body.looks), looks + 1, "it follows the face it found")
 
     def test_the_head_comes_back_only_once_the_pet_has_said_what_it_saw(self):
         body, watch = GestureBody(), FaceWatch()

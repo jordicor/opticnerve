@@ -1119,6 +1119,24 @@ class SessionTests(unittest.TestCase):
         self.assertIn("end_conversation", tools)
         self.assertNotIn("a TV or a film may be playing", instructions)
 
+    def test_the_pet_cannot_open_itself_while_a_voice_is_being_judged_at_the_gate(self):
+        quiet = [mic_item(0.0005) for _ in range(50)]
+        loud = [mic_item(0.1) for _ in range(25)]
+        provider = FakeProvider()
+        opened: List[bool] = []
+        session: Optional[RealtimeSession] = None
+
+        def claim(seconds: float) -> Optional[str]:
+            assert session is not None
+            opened.append(session.open_now("[say hello]"))  # the mind calls just then, from its own thread
+            return None  # this camera answers the voice
+
+        session = self.make(provider, FakeMic(quiet + loud), FakeOut(), gate="voice", claim=claim)
+        summary = self.run_session(session)
+        self.assertEqual(opened, [False])
+        self.assertEqual(provider.texts, [], "the model hears the voice, not also the pet's cue")
+        self.assertTrue(summary["connected"])
+
     def test_a_conversation_opened_by_its_name_knows_most_of_what_it_hears_is_not_for_it(self):
         provider = FakeProvider()
         self.run_session(self.make(provider, FakeMic([mic_item(0.1)]), FakeOut(), name_only=True))
@@ -1510,6 +1528,26 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session_module.last_seconds(chunks, 16000, 0.06), chunks[-3:])
         self.assertEqual(session_module.last_seconds(chunks, 16000, 1.0), chunks)
 
+    def test_live_game_uses_the_announced_rounds_and_drains_the_last_voice_turn(self):
+        requested = []
+
+        async def talk(provider):
+            provider.emit(kind="audio", pcm=bytes(480), rate=OUT_RATE, turn="t1")
+            provider.emit(
+                kind="tool_call", call_id="game", name="play_game", args={"game": "statues", "rounds": 3, "kids": True}, turn="t1"
+            )
+            await provider.wait_results(1)
+
+        out = FakeOut()
+        summary = self.run_session(
+            self.make(
+                FakeProvider(talk), FakeMic([], end=False), out, play_game=lambda game, options: requested.append((game, options))
+            )
+        )
+        self.assertEqual(requested, [("statues", {"rounds": 3, "kids": True})])
+        self.assertEqual(summary["reason"], "end_conversation")
+        self.assertEqual(out.written, [bytes(480)])
+
     def test_a_second_goodbye_after_end_conversation_is_not_played(self):
         async def talk(provider):
             provider.emit(kind="audio", pcm=bytes(480), rate=OUT_RATE, turn="t1")  # "¡Hasta luego!"
@@ -1766,6 +1804,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(session._motions_pending, {"gesture": 0, "directed": 0})
         session.vision.set_enabled(False)
         self.assertIsNone(session._admit_tool("look_at"), "an audio-only head turn needs no photo budget")
+
+    def test_the_voice_cannot_reopen_images_the_owner_turned_off(self):
+        self.config = dataclasses.replace(self.config, share_images=False)
+
+        async def script(provider):
+            provider.emit(kind="tool_call", call_id="on", name="vision_settings", args={"action": "enable"})
+            await provider.wait_results(1)
+            self.assertFalse(provider.results[-1][2]["ok"])
+
+        provider = FakeProvider(end_after(script))
+        session = self.make(provider, FakeMic([], end=False), FakeOut(), vision=VisionState("off"))
+        self.run_session(session)
+        self.assertEqual(session.vision.mode, "off")
 
     def test_cached_preview_regions_use_no_photo_slot_and_vision_off_erases_them(self):
         from opticnerve.companion.tools import CompanionTools
@@ -2388,6 +2439,7 @@ class SessionTests(unittest.TestCase):
             details={"above_floor_db": 33.0},
         )
         clip_id = clips.entries()[0]["id"]
+        owner = enroll_owner("Jordi")
 
         async def ask(provider: FakeProvider) -> None:
             provider.emit(kind="tool_call", call_id="h1", name="heard_sounds", args={})
@@ -2399,7 +2451,8 @@ class SessionTests(unittest.TestCase):
 
         out = FakeOut()
         provider = FakeProvider(end_after(ask))
-        self.run_session(self.make(provider, FakeMic([], end=False), out, heard=clips))
+        household = lambda: Audience("home", "", (owner,))  # noqa: E731
+        self.run_session(self.make(provider, FakeMic([], end=False), out, heard=clips, audience=household))
         results = {call_id: result for call_id, _, result, _ in provider.results}
         self.assertEqual(results["h1"]["count"], 1)
         self.assertEqual(results["h1"]["sounds"][0]["above_floor_db"], 33.0)
@@ -2414,6 +2467,137 @@ class SessionTests(unittest.TestCase):
         provider = FakeProvider()
         self.run_session(self.make(provider, FakeMic([]), FakeOut()))
         self.assertNotIn("heard_sounds", provider.connected[0][1])
+
+    def test_who_is_in_view_is_looked_at_again_at_every_line_someone_says(self):
+        owner = enroll_owner("Jordi")
+        with_owner = Audience("home", "", (owner,))
+        with_a_guest = Audience("home", "", (owner,), 1)
+        seen = iter([with_owner, with_a_guest])
+        last: Dict[str, Any] = {"audience": None}
+
+        def audience() -> Audience:
+            last["audience"] = next(seen, last["audience"])
+            return last["audience"]
+
+        async def talk(provider: FakeProvider) -> None:
+            searching = threading.Event()
+            session._io_executor.submit(searching.wait, 5)  # a slow tool (a web search) holds the tools' worker
+            provider.emit(kind="transcript", role="user", text="hola")
+            for _ in range(100):
+                if with_a_guest in session.audiences:
+                    break
+                await asyncio.sleep(0.01)
+            before_answer.append(with_a_guest in session.audiences)
+            searching.set()
+            provider.emit(kind="turn_complete")
+
+        before_answer: List[bool] = []
+        provider = FakeProvider(end_after(talk))
+        session = self.make(provider, FakeMic([], end=False), FakeOut(), audience=audience)
+        self.run_session(session)
+        self.assertEqual(session.audiences[:2], [with_owner, with_a_guest])
+        self.assertEqual(before_answer, [True], "looked at as the line comes in, not only once the answer ends")
+
+    def test_the_conversation_opens_once_the_picture_shows_who_is_there(self):
+        owner = enroll_owner("Jordi")
+        turning = Audience("home", "", (), 1, looked=False)
+        with_owner = Audience("home", "", (owner,))
+        seen = iter([turning, with_owner])
+        last: Dict[str, Any] = {"audience": None}
+
+        def audience() -> Audience:
+            last["audience"] = next(seen, last["audience"])
+            return last["audience"]
+
+        session = self.make(FakeProvider(), FakeMic([]), FakeOut(), audience=audience)
+        self.run_session(session)
+        self.assertEqual(session.audiences[:2], [turning, with_owner])
+        self.assertEqual(session._runner._opened_with, with_owner, "its history and the owner's tools are the owner's")
+
+    def test_a_stop_while_it_waits_to_see_who_is_there_connects_nothing(self):
+        def turning() -> Audience:
+            session.request_stop()
+            return Audience("home", "", (), 1, looked=False)
+
+        provider = FakeProvider()
+        session = self.make(provider, FakeMic([]), FakeOut(), audience=turning)
+        self.run_session(session)
+        self.assertEqual(provider.connected, [])
+
+    def test_the_night_is_added_to_the_opening_only_for_the_household(self):
+        owner = enroll_owner("Jordi")
+        # The owner was alone when the mind asked; when it opens, the owner is alone or a guest came.
+        for audience, sent in (
+            (Audience("home", "", (owner,)), "[say hello] [the night]"),
+            (Audience("home", "", (owner,), 1), "[say hello]"),
+        ):
+            provider = FakeProvider()
+            session = self.make(
+                provider,
+                FakeMic([mic_item(0.0005)], end=False),
+                FakeOut(),
+                gate="voice",
+                idle_timeout=0.2,
+                audience=lambda audience=audience: audience,
+            )
+
+            async def main(session: RealtimeSession = session) -> None:
+                task = asyncio.create_task(session.run())
+                while not session.waiting:
+                    await asyncio.sleep(0.01)
+                self.assertTrue(session.open_now("[say hello]", " [the night]"))
+                await asyncio.wait_for(task, 5)
+
+            asyncio.run(main())
+            self.assertEqual(provider.texts, [sent], audience)
+
+    def test_kept_recordings_and_the_diary_are_only_for_the_household(self):
+        from datetime import datetime, timedelta
+
+        from opticnerve.mind.house import HouseDiary
+        from opticnerve.pet.hearing import SoundClips
+
+        clips = SoundClips("")
+        clips.keep(
+            "loud_noise",
+            array("h", [3000, -3000] * 4000).tobytes(),
+            8000,
+            at=datetime.now().astimezone() - timedelta(hours=2),
+            details={"above_floor_db": 20.0},
+        )
+        clip_id = clips.entries()[0]["id"]
+        now = datetime.now().astimezone()
+        HouseDiary("").append("someone in view during a look", now - timedelta(hours=3), kind="presence")
+        HouseDiary("").append("an old note", now - timedelta(hours=30))
+        owner = enroll_owner("Jordi")
+
+        async def ask(provider: FakeProvider) -> None:
+            provider.emit(kind="tool_call", call_id="d1", name="house_diary", args={})
+            await provider.wait_results(1)
+            provider.emit(kind="tool_call", call_id="p1", name="play_heard_sound", args={"id": clip_id})
+            await provider.wait_results(2)
+
+        for audience, allowed in (
+            (Audience("home", "", (owner,)), True),
+            (Audience("home", "", (owner,), 1), False),  # a stranger in view too
+            (Audience("home", "", (), 0, 1), False),  # a face the pet could not tell
+            (Audience("home", ""), False),  # nobody recognized (recognition off)
+        ):
+            out = FakeOut()
+            provider = FakeProvider(end_after(ask))
+            self.run_session(
+                self.make(provider, FakeMic([], end=False), out, heard=clips, audience=lambda audience=audience: audience)
+            )
+            results = {call_id: result for call_id, _, result, _ in provider.results}
+            self.assertEqual(results["d1"]["ok"], allowed, audience)
+            # Nor do the instructions carry the diary to anyone else.
+            self.assertEqual("someone in view during a look" in provider.connected[0][0], allowed, audience)
+            self.assertEqual(results["p1"]["ok"], allowed, audience)
+            if allowed:
+                self.assertEqual([note["text"] for note in results["d1"]["notes"]], ["someone in view during a look"])
+                self.assertEqual(results["d1"]["notes"][0]["kind"], "presence")
+            else:
+                self.assertEqual(out.written, [], "nothing played")
 
     def test_tools_that_ran_are_heard_and_what_was_said_is_kept(self):
         heard: List[Tuple[str, Dict[str, Any]]] = []
@@ -2746,6 +2930,41 @@ TOOLS = [
 
 @unittest.skipUnless(HAS_WEBSOCKETS, "websockets is not installed (uv sync --extra realtime)")
 class GeminiAdapterTests(unittest.TestCase):
+    def test_a_send_the_old_socket_closed_under_goes_on_the_new_one_after_resume(self):
+        from websockets.exceptions import ConnectionClosedOK
+
+        from opticnerve.realtime.transport import WebSocketAdapter
+
+        class Socket:
+            def __init__(self, hold: bool):
+                self.sent: List[str] = []
+                self.closed = asyncio.Event()
+                self.hold = hold
+
+            async def send(self, text: str) -> None:
+                if self.hold:
+                    await self.closed.wait()
+                    raise ConnectionClosedOK(None, None)
+                self.sent.append(text)
+
+            async def close(self) -> None:
+                self.closed.set()
+
+        async def scenario() -> List[str]:
+            adapter = WebSocketAdapter("wss://example.invalid/ws", {})
+            old, new = Socket(hold=True), Socket(hold=False)
+            adapter._ws, adapter._ready = old, asyncio.Event()
+            adapter._ready.set()
+            sending = asyncio.ensure_future(adapter._send_json({"audio": 1}))
+            await asyncio.sleep(0)
+            await adapter._replace_socket()  # resume: ready cleared, the old socket closed
+            adapter._ws = new
+            adapter._ready.set()
+            await asyncio.wait_for(sending, 5)
+            return new.sent
+
+        self.assertEqual(asyncio.run(scenario()), ['{"audio": 1}'])
+
     def test_gemini_four_fast_mode_and_proactive_video_are_explicit(self):
         setup = gemini_setup_message("gemini-4-live", "Coach", TOOLS, proactive_video=True)["setup"]
         self.assertEqual(setup["proactivity"], {"proactiveAudio": True, "proactiveVideo": True})
@@ -2945,6 +3164,33 @@ class GeminiAdapterTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_WEBSOCKETS, "websockets is not installed (uv sync --extra realtime)")
 class OpenAICompatAdapterTests(unittest.TestCase):
+    def test_two_tool_results_ask_for_one_response_at_a_time(self):
+        async def scenario() -> List[str]:
+            provider = OpenAICompatRealtime(self.config, "openai")
+            sent: List[str] = []
+
+            async def send(message: Dict[str, Any]) -> None:
+                sent.append(message["type"])
+
+            provider._send_json = send  # type: ignore[method-assign]
+            await provider.send_tool_result("c1", "look", {"ok": True}, silent=False)
+            await provider.send_tool_result("c2", "recall", {"ok": True}, silent=False)
+            # A late answer to an earlier cancel does not stand for the response asked.
+            provider._handle({"type": "error", "error": {"code": "response_cancel_not_active", "message": "late"}})
+            await provider._after_handle()
+            provider._handle({"type": "response.created", "response": {"id": "r1"}})
+            await provider._after_handle()
+            before_done = sent.count("response.create")
+            provider._handle({"type": "response.done", "response": {"id": "r1"}})
+            await provider._after_handle()  # the second result's answer, once the first response ended
+            return before_done, sent
+
+        with temp_home(KEYS):
+            self.config = Config.load()
+            before_done, sent = asyncio.run(scenario())
+        self.assertEqual(before_done, 1, "one response at a time")
+        self.assertEqual(sent.count("response.create"), 2)
+
     def test_session_update_shapes(self):
         from opticnerve.realtime.continuity import HISTORY_TOOL
 
@@ -2960,7 +3206,8 @@ class OpenAICompatAdapterTests(unittest.TestCase):
         wide = session_update_message("openai", "x", [], telephone=False)["session"]
         self.assertEqual(wide["audio"]["output"]["format"], {"type": "audio/pcm", "rate": 24000})
         self.assertNotIn("tools", wide)
-        self.assertNotIn("transcription", wide["audio"]["input"])
+        # Always the person's own words: the spoken PIN and the conversation memory need them.
+        self.assertEqual(wide["audio"]["input"]["transcription"], {"model": "gpt-transcribe"})
         recording = session_update_message("openai", "x", [HISTORY_TOOL], telephone=False)["session"]
         self.assertEqual(recording["audio"]["input"]["transcription"], {"model": "gpt-transcribe"})
         xai = session_update_message("xai", "x", TOOLS, voice="eve")["session"]

@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .. import paths
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..security import mask_secret
 from ..vision import require_cv2, write_image
 from .vision import (
@@ -181,6 +182,10 @@ def number_players(boxes: Sequence[Box], shape: Tuple[int, ...]) -> List[Player]
         Player(number=index, box=box.expanded(width, height), position=position_label(box, width))
         for index, box in enumerate(ordered, start=1)
     ]
+
+
+class GameStopped(Exception):
+    """The panel asked for the body back between game steps."""
 
 
 class LensCovered(Exception):
@@ -368,6 +373,7 @@ class GameController:
         self.frame_shape: Tuple[int, ...] = ()
         self._frames: Any = None
         self._counter = 0
+        self.cancel: Optional[threading.Event] = None
 
     # -- driver ---------------------------------------------------------------
 
@@ -377,6 +383,7 @@ class GameController:
         failure: Optional[Exception] = None
         replay: Optional[str] = None
         try:
+            self.check_stop()
             self.set_state("setup")
             self.setup()
             self.set_state("intro")
@@ -394,7 +401,7 @@ class GameController:
                 self.announce_winner("lens-covered")
             self.set_state("finish")
             self.finish()
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, GameStopped):
             interrupted = True
             self.emit("interrupted", state=self.state, phase=self.phase, round=self.round)
         except Exception as exc:
@@ -436,15 +443,18 @@ class GameController:
         Their errors are reported as ``cleanup_error`` events. After a game error they become
         notes on it and that error stays the one raised; otherwise the first one is raised."""
         errors: List[Tuple[str, Exception]] = []
-        try:
-            self.cleanup()
-        except Exception as exc:
-            errors.append(("cleanup", exc))
         replay: Optional[str] = None
         try:
-            replay = self.close_replay()
-        except Exception as exc:
-            errors.append(("close_replay", exc))
+            try:
+                self.cleanup()
+            except Exception as exc:
+                errors.append(("cleanup", exc))
+        finally:
+            # A second Ctrl-C during cleanup() still closes the replay before it ends the run.
+            try:
+                replay = self.close_replay()
+            except Exception as exc:
+                errors.append(("close_replay", exc))
         for step, exc in errors:
             message = mask_secret(str(exc))
             self.emit("cleanup_error", step=step, message=message)
@@ -647,10 +657,21 @@ class GameController:
 
     def next_frame(self, check_lens: bool = False) -> Tuple[float, Any]:
         """The next new frame (timestamp, frame); raises LensCovered when checking the lens."""
+        self.check_stop()
         if self._frames is None:
             self._frames = self.body.frames()
         try:
-            self._counter, timestamp, frame = self._frames.wait_for_new(self._counter, timeout=FRAME_TIMEOUT_SECONDS)
+            deadline = time.monotonic() + FRAME_TIMEOUT_SECONDS
+            while True:
+                try:
+                    self._counter, timestamp, frame = self._frames.wait_for_new(
+                        self._counter, timeout=0.25 if self.cancel is not None else FRAME_TIMEOUT_SECONDS
+                    )
+                    break
+                except TimeoutError:
+                    self.check_stop()
+                    if self.cancel is None or time.monotonic() >= deadline:
+                        raise
         except EOFError as exc:
             raise RuntimeError("The video source ended during the game; replay recorded clips with loop-file:<path>") from exc
         if check_lens and self.lens is not None and self.lens.update(frame):
@@ -707,7 +728,7 @@ class GameController:
                         raise LensCovered(timestamp)
                     raise RuntimeError(
                         f"The image never moved within {self.options.settle_timeout:g}s while the head turned back; "
-                        "check the PTZ (opticnerve move left) and that the video source is this camera"
+                        f"check the PTZ ({cli_name()} move left) and that the video source is this camera"
                     )
                 raise RuntimeError(
                     f"The image did not settle within {self.options.settle_timeout:g}s after the head moved "
@@ -720,12 +741,22 @@ class GameController:
         while self.body.speaking():
             if self.clock() >= deadline:
                 raise RuntimeError(f"The speaker did not finish within {QUIET_TIMEOUT_SECONDS:g}s")
-            self.sleep(QUIET_POLL_SECONDS)
+            self.wait_seconds(QUIET_POLL_SECONDS)
 
     def sleep_until(self, deadline: float) -> None:
         remaining = deadline - self.clock()
         if remaining > 0:
-            self.sleep(remaining)
+            self.wait_seconds(remaining)
+
+    def check_stop(self) -> None:
+        if self.cancel is not None and self.cancel.is_set():
+            raise GameStopped()
+
+    def wait_seconds(self, seconds: float) -> None:
+        if self.cancel is None:
+            self.sleep(seconds)
+        elif self.cancel.wait(seconds):
+            raise GameStopped()
 
     def close_replay(self) -> Optional[str]:
         entries = len(self.replay)

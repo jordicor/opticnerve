@@ -28,6 +28,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from . import paths, secret_store
 from .errors import ConfigError
 from .files import exclusive_lock, write_atomic
+from .launcher import cli_name
 
 PIN_SECRET = "OPTICNERVE_OWNER_PIN"
 MIN_DIGITS, MAX_DIGITS = 4, 8
@@ -127,7 +128,7 @@ def _parts(stored: str) -> Tuple[int, bytes, bytes]:
             raise ValueError(prefix)
         return iterations, salt_bytes, digest_bytes
     except (ValueError, binascii.Error):
-        raise ConfigError(f"{PIN_SECRET} is not a PIN hash. Set the PIN with: opticnerve pin set") from None
+        raise ConfigError(f"{PIN_SECRET} is not a PIN hash. Set the PIN with: {cli_name()} pin set") from None
 
 
 def checked_hash(stored: str) -> str:
@@ -174,7 +175,7 @@ def _read() -> Dict[str, Any]:
         if paused is not None and datetime.fromisoformat(paused).tzinfo is None:
             raise ValueError(paused)
     except (ValueError, KeyError, TypeError):
-        raise ConfigError(f"Invalid PIN state in {path}; start the count again with: opticnerve pin unlock") from None
+        raise ConfigError(f"Invalid PIN state in {path}; start the count again with: {cli_name()} pin unlock") from None
     return {"failures": failures, "paused_until": paused}
 
 
@@ -216,7 +217,7 @@ def verify(raw: Any, now: Optional[datetime] = None) -> Dict[str, Any]:
     with _locked_state():
         stored = current()
         if not stored:
-            raise ConfigError("No PIN is set. Your owner sets one on the computer: opticnerve pin set")
+            raise ConfigError(f"No PIN is set. Your owner sets one on the computer: {cli_name()} pin set")
         state = _read()
         if state["failures"] >= TRIES_BEFORE_LOCK:
             return {"result": "locked"}

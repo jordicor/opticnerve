@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import requests
 
@@ -20,7 +20,8 @@ from . import paths
 from .config import Config, is_loopback_url, load_camera_profiles, tapo_source_secret, tapo_source_url
 from .errors import ConfigError
 from .files import write_atomic
-from .proc import missing_executable_error
+from .launcher import cli_name
+from .proc import audio_duration_seconds, missing_executable_error
 from .security import mask_secret, sanitize
 
 GO2RTC_RTSP_PORT = 8554
@@ -29,6 +30,17 @@ VOLUME_FOLDER = "volume"
 VOLUME_TIMEOUT_SECONDS = 60
 # go2rtc starts playback a moment after the POST returns; the margin keeps the tail of a line.
 SPEAKER_MARGIN_SECONDS = 0.3
+# go2rtc answers when playback starts. A process whose relay stops when it ends (a one-shot command in a
+# container) waits for the clip to play out instead: see wait_for_playback().
+_wait_for_playback = False
+
+
+def wait_for_playback() -> None:
+    """From now on in this process, send_audio_go2rtc returns once its clip has played."""
+    global _wait_for_playback
+    _wait_for_playback = True
+
+
 # Realtime conversations publish their live voice into this go2rtc stream, which must
 # exist (empty) in go2rtc.yaml because go2rtc only accepts pushes into declared streams.
 VOICE_STREAM_SUFFIX = "_voice"
@@ -61,7 +73,7 @@ GO2RTC_EXEC_ALLOW_PATHS = ("ffmpeg",)
 
 def go2rtc_unreachable(config: Config, exc: Exception) -> RuntimeError:
     return RuntimeError(
-        f"go2rtc is not reachable at {config.go2rtc_url} ({type(exc).__name__}). Start it with: opticnerve go2rtc start"
+        f"go2rtc is not reachable at {config.go2rtc_url} ({type(exc).__name__}). Start it with: {cli_name()} go2rtc start"
     )
 
 
@@ -72,7 +84,7 @@ def go2rtc_api_password_path() -> Path:
 def _read_api_password(path: Path) -> str:
     password = path.read_text(encoding="ascii").strip()
     if not password:
-        raise RuntimeError(f"{path} is empty. Delete it and restart go2rtc: opticnerve go2rtc stop, then go2rtc start")
+        raise RuntimeError(f"{path} is empty. Delete it and restart go2rtc: {cli_name()} go2rtc stop, then go2rtc start")
     return password
 
 
@@ -89,10 +101,15 @@ def go2rtc_api_password() -> str:
 
 
 def go2rtc_auth(config: Config) -> Optional[Tuple[str, str]]:
-    """What every API call sends: the pair of the go2rtc that 'go2rtc start' runs on this machine.
-    None for a go2rtc elsewhere, or one the bridge never started here."""
+    """What every API call sends: the pair of the go2rtc that 'go2rtc start' runs on this machine (on loopback, or
+    with OPTICNERVE_GO2RTC_LAN at a LAN address and its API port, as 'go2rtc start' accepts it). None for a go2rtc
+    elsewhere, or one the bridge never started here."""
+    from .go2rtc_manager import GO2RTC_API_PORT  # go2rtc_manager imports this module.
+
+    url = config.go2rtc_url
     path = go2rtc_api_password_path()
-    if not is_loopback_url(config.go2rtc_url) or not path.is_file():
+    started_here = is_loopback_url(url) or (config.go2rtc_lan and urlparse(url).port == GO2RTC_API_PORT)
+    if not started_here or not path.is_file():
         return None
     return GO2RTC_API_USER, _read_api_password(path)
 
@@ -101,7 +118,7 @@ def go2rtc_failure(config: Config, response: requests.Response) -> RuntimeError:
     if response.status_code == 401:
         return RuntimeError(
             f"go2rtc at {config.go2rtc_url} asks for a password the bridge does not have. "
-            "Restart it: opticnerve go2rtc stop, then opticnerve go2rtc start"
+            f"Restart it: {cli_name()} go2rtc stop, then {cli_name()} go2rtc start"
         )
     return RuntimeError(f"go2rtc error {response.status_code}: {mask_secret(response.text[:500])}")
 
@@ -126,7 +143,7 @@ def go2rtc_file_path(resolved: Path) -> str:
     if any(char.isspace() for char in relative) or running_record() is None:
         raise ConfigError(
             f"go2rtc cannot play files whose path contains spaces: {resolved}. Keep the file inside the bridge home "
-            "and run go2rtc with 'opticnerve go2rtc start' (it then reads such files by a relative path), "
+            f"and run go2rtc with '{cli_name()} go2rtc start' (it then reads such files by a relative path), "
             f"or use folders without spaces ({paths.HOME_ENV} or --home for the bridge home)."
         )
     return relative
@@ -181,6 +198,7 @@ def send_audio_go2rtc(config: Config, audio_path: str, stream_name: Optional[str
 
     # go2rtc reads the file itself, so it must run on this machine and see the same path.
     src = f"ffmpeg:{go2rtc_file_path(resolved)}#audio={config.go2rtc_audio_codec}#input=file"
+    lasts = audio_duration_seconds(str(resolved)) if _wait_for_playback else None
     try:
         response = requests.post(
             f"{config.go2rtc_url}/api/streams",
@@ -192,6 +210,8 @@ def send_audio_go2rtc(config: Config, audio_path: str, stream_name: Optional[str
         raise go2rtc_unreachable(config, exc) from exc
     if response.status_code >= 400:
         raise go2rtc_failure(config, response)
+    if lasts is not None:
+        time.sleep(lasts + SPEAKER_MARGIN_SECONDS)
     try:
         return sanitize(response.json())
     except ValueError:

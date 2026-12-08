@@ -24,6 +24,7 @@ from . import paths
 from .envfile import read_env_file, remove_env_keys, update_env_file
 from .errors import ConfigError
 from .files import write_atomic
+from .launcher import cli_name
 from .proc import uv_sync_hint
 
 STORE_ENV = "OPTICNERVE_SECRET_STORE"
@@ -42,6 +43,7 @@ SECRET_NAMES = (
     "PICOVOICE_ACCESS_KEY",
     "AURVEK_DEVICE_TOKEN",
     "OPTICNERVE_MIND_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
     # Not the owner's PIN itself: its salted hash, written only by 'opticnerve pin set' and read when it is
     # needed (pin.py), never by Config.
     "OPTICNERVE_OWNER_PIN",
@@ -122,7 +124,7 @@ def system_keyring() -> Any:
     if not _is_system_backend(backend):
         raise ConfigError(
             f"No operating-system keyring answers on this computer (the keyring package found {type(backend).__module__}). "
-            f"Set {STORE_ENV}=file in {paths.env_file()} and save the passwords again with: opticnerve setup"
+            f"Set {STORE_ENV}=file in {paths.env_file()} and save the passwords again with: {cli_name()} setup"
         )
     return keyring
 
@@ -172,7 +174,7 @@ def reader() -> Callable[[str], str]:
     if written:
         raise ConfigError(
             f"{', '.join(written)} in {paths.env_file()}: with {STORE_ENV}=keyring secrets live in the operating "
-            "system's keyring, not in that file. Move them there: opticnerve secrets move --to keyring"
+            f"system's keyring, not in that file. Move them there: {cli_name()} secrets move --to keyring"
         )
     opened: List[Keyring] = []
 

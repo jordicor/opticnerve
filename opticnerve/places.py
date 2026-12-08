@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from . import paths
 from .body import BODY_LOCK_FILE
-from .config import Config, camera_place, camera_room, capability_on, load_camera_profiles
+from .config import Config, camera_place, camera_room, capability_on, load_camera_profiles, profile_text
 from .errors import ConfigError
 from .files import exclusive_lock
 from .hub import mosaic_jpeg
@@ -73,11 +73,14 @@ def images_off(camera: str) -> bool:
 
 def other_places(place: str) -> Dict[str, Tuple[Reachable, ...]]:
     """The cameras of every place but ``place`` that may be reached from elsewhere, by place, read from the
-    profiles without loading them (no secret of another place is read before the owner asks for it)."""
+    profiles without loading them (no secret of another place is read before the owner asks for it). A Pocket 3
+    films wherever it goes: it is no camera of a place."""
     found: Dict[str, List[Reachable]] = {}
     for name, profile in (("", {}), *load_camera_profiles().items()):
         where = camera_place(name, profile)
         if where == place or (not name and not os.getenv("OPTICNERVE_HOST", "").strip()):
+            continue
+        if profile_text(profile, "model", "OPTICNERVE_CAMERA_MODEL", "C210").upper() == "POCKET3":
             continue
         if capability_on("OPTICNERVE_REACHABLE", "reachable", name, profile):
             found.setdefault(where, []).append((name, camera_room(name, profile, where)))
@@ -114,7 +117,7 @@ def turn_head(config: Config, pan: float, tilt: float) -> Tuple[float, float]:
         with create_ptz(config) as session:
             return session.look_at(pan, tilt, TURN_SPEED)
     except (ONVIFError, ZeepError) as exc:
-        raise RuntimeError(mask_secret(f"The head did not turn: {exc}")) from exc
+        raise RuntimeError(mask_secret(f"The head did not turn: {exc}", config.secret_values())) from exc
 
 
 class _HeadBusy(Exception):
@@ -199,7 +202,11 @@ class Elsewhere:
         if images_off(camera.camera_profile):
             return _off(camera)
         if turn is not None:
-            report["turned"] = self._turned(camera, turn, dry_run)
+            try:
+                report["turned"] = self._turned(camera, turn, dry_run)
+            except (RuntimeError, OSError) as exc:
+                why = mask_secret(str(exc), camera.secret_values())[:300] or type(exc).__name__
+                report["turned"] = {"to": [round(value, 3) for value in turn], "done": False, "why": why}
         try:
             frame = self._frame(camera)
         except (RuntimeError, OSError) as exc:

@@ -5,7 +5,7 @@
 app and a recording companion profile. [Camkin](https://github.com/jordicor/camkin)
 focuses on the home: conversation, guardian behavior, games and personality.
 
-Both products are small Python packages that require **Opticnerve 0.2.0 exactly**.
+Both products are small Python packages that require **Opticnerve 0.3.0 exactly**.
 They do not contain copies of the engine. `jibwing start` runs the engine's
 `companion` command; `camkin start` runs `live`. All existing engine commands stay
 available through either product name, subject to the connected camera's capabilities.

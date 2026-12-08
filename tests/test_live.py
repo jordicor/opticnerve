@@ -264,12 +264,20 @@ class ScriptedSession:
         self.options = options
         self.stop_requested = threading.Event()
         self.opened: List[str] = []
+        self.audience: Any = None
+        self.audiences: List[Any] = []
+        self.conversation_id = ""
+
+    def current_audience(self) -> Any:
+        if not self.audiences or self.audiences[-1] != self.audience:
+            self.audiences.append(self.audience)
+        return self.audience
 
     def request_stop(self) -> None:
         self.stop_requested.set()
 
-    def open_now(self, cue: str) -> bool:
-        self.opened.append(cue)
+    def open_now(self, cue: str, household: str = "") -> bool:
+        self.opened.append(cue + household)
         return True
 
     async def run(self) -> Dict[str, Any]:
@@ -391,6 +399,33 @@ class ConversationLoopTests(unittest.TestCase):
             [(turn["conversation"], turn["speaker"], turn["learn"]) for turn in turns],
             [("2026-11-21T10:00+01:00", "jordi", True)] * 2,
         )
+
+    def test_a_conversation_keeps_its_lines_as_whom_it_was_with_alone_and_learns_only_undisturbed(self):
+        from opticnerve.live import kept_as
+        from opticnerve.memory import Audience
+        from opticnerve.people import EMBEDDING_SIZE, save_person
+
+        owner = enroll_owner("Jordi")
+        ana = save_person("Ana", "member", ["home"], [[0.0, 1.0] + [0.0] * (EMBEDDING_SIZE - 2)], here_now())
+        nobody = Audience("home", "")
+        with_owner = Audience("home", "", (owner,))
+        # Called from out of view, then found: the owner's, and it may learn.
+        self.assertEqual(kept_as(self.config, [nobody, with_owner, nobody]), ("jordi", True))
+        # A guest came meanwhile: still the owner's (only they and the owner may hear it), without learning.
+        self.assertEqual(kept_as(self.config, [with_owner, Audience("home", "", (owner,), guests=1)]), ("jordi", False))
+        # Never with one person alone: the place's.
+        self.assertEqual(kept_as(self.config, [nobody, Audience("home", "", (owner, ana))]), (None, False))
+        # With two different people alone in turn: not kept.
+        self.assertIsNone(kept_as(self.config, [with_owner, Audience("home", "", (ana,))]))
+        # A turning head tells nobody: no guest came, the owner's and it learns.
+        turning = Audience("home", "", guests=1, looked=False)
+        self.assertEqual(kept_as(self.config, [with_owner, turning, with_owner]), ("jordi", True))
+        # Ana left the pet's people before it ended: her lines are not kept as the place's.
+        with_ana = Audience("home", "", (ana,))
+        from opticnerve.people import delete_person
+
+        delete_person("ana")
+        self.assertIsNone(kept_as(self.config, [nobody, with_ana]))
 
     def test_a_fact_kept_on_purpose_is_tied_to_the_line_that_asked_and_one_forgotten_takes_it(self):
         from opticnerve import memory

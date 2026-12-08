@@ -11,6 +11,7 @@ from typing import Any
 from .. import paths, pin, pinpad
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..proc import print_json
 from ..secret_store import read_secret_file
 from .common import command
@@ -46,7 +47,7 @@ def cmd_pin_pad(config: Config, args: argparse.Namespace) -> None:
     from ..personas import active_persona, pet_name
 
     if not pin.current():
-        raise ConfigError("No PIN is set. Set one with: opticnerve pin set")
+        raise ConfigError(f"No PIN is set. Set one with: {cli_name()} pin set")
     if not pinpad.available():
         raise ConfigError("This computer cannot show the keypad: it needs Tk (tkinter) and, on Linux, a display")
     pad = pinpad.PinPad(
@@ -73,7 +74,7 @@ def cmd_pin_unlock(args: argparse.Namespace) -> None:
 def cmd_pin_clear(args: argparse.Namespace) -> None:
     if not args.yes:
         raise ConfigError(
-            "Removing the PIN leaves your other places to your face alone. Confirm with: opticnerve pin clear --yes"
+            f"Removing the PIN leaves your other places to your face alone. Confirm with: {cli_name()} pin clear --yes"
         )
     print_json(pin.clear_pin())
 

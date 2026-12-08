@@ -397,6 +397,14 @@ class VisionSenseTests(unittest.TestCase):
         self.assertEqual(faces[0].data["side"], "right")
         self.assertGreater(faces[0].data["width"], 0.25)
 
+    def test_a_blank_wall_still_answers_a_search_with_nobody(self):
+        watch = FaceWatch(clock=lambda: 1.0)
+        sense = VisionSense(face_detector=lambda frame: (_ for _ in ()).throw(AssertionError("detected")), watch=watch)
+        feed(sense, timeline(0.0, 1.0, np.full((180, 320, 3), 128, np.uint8)))
+        sighting = watch.latest(10.0)
+        self.assertIsNotNone(sighting, "a search turned to a blank wall hears that nobody is there")
+        self.assertEqual(sighting.faces, ())
+
     def test_a_face_in_a_picture_that_still_moves_has_no_head_position(self):
         # The camera reports where the head was sent; a long turn still moves in the frames after it "ended".
         faces = [Face(x=0.6, y=0.3, width=0.2, height=0.3, score=0.9, yaw_ratio=0.0)]
@@ -957,6 +965,28 @@ class EngineTests(PetTestCase):
         self.assertEqual(body_actions(body)[-1], ("sound", "surprised"))
         with self.assertRaisesRegex(RuntimeError, "not paused"):
             engine.resume()
+
+    def test_someone_talking_during_the_good_night_line_keeps_the_pet_paused_not_asleep(self):
+        config = self.config()
+        line = threading.Event()
+        waiting = threading.Event()
+
+        class GoodNight(RecordingBody):
+            def speaking(self) -> bool:
+                waiting.set()  # only the sleep step asks: it waits for the good-night line
+                return not line.is_set()
+
+        engine, _, clock, _, _ = self.engine(config, rules=build(NAP_RULES), body=GoodNight(config, time_scale=0.0))
+        engine.handle(Event("motion_start", clock(), {}))
+        self.assertTrue(waiting.wait(5), "the sleep step reached the good-night line")
+        talking = threading.Thread(target=engine.pause)
+        talking.start()
+        self.wait_for(lambda: engine.state == "paused")
+        line.set()  # pause() stops the speaker: the good-night line ends
+        talking.join(5)
+        self.assertEqual(engine.state, "paused", "the sleep step no longer overwrites the conversation's pause")
+        engine.resume()
+        self.assertEqual(engine.state, "idle")
 
     def test_idle_life_is_reproducible_with_a_seed(self):
         def run(seed: int) -> List[Tuple[str, str]]:

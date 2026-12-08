@@ -27,6 +27,7 @@ from .discovery import DEFAULT_TIMEOUT_SECONDS, describe_device, discover, is_va
 from .doctor import STT_CLOUD_KEYS, Check, camera_live_checks, format_check, redact
 from .envfile import read_env_file, update_env_file
 from .errors import ConfigError
+from .launcher import cli_name
 from .local_whisper import MODEL_SIZES, WhisperProfile, cached_model, cpu_compute_type, prepare_model, recommend_profile
 from .personas import list_personas, load_persona
 from .products import ProductProfile
@@ -246,8 +247,8 @@ def non_interactive_answers(
 def require_terminal() -> None:
     if sys.stdin is None or not sys.stdin.isatty():
         raise ConfigError(
-            "Interactive setup needs a terminal. AI agents and scripts: opticnerve setup --non-interactive "
-            "--host <camera ip> --user <camera account user> --password-file <file> (see: opticnerve setup --help)"
+            f"Interactive setup needs a terminal. AI agents and scripts: {cli_name()} setup --non-interactive "
+            f"--host <camera ip> --user <camera account user> --password-file <file> (see: {cli_name()} setup --help)"
         )
 
 
@@ -397,7 +398,7 @@ def _ensure_hearing_software(inherited: dict[str, str]) -> None:
     if not uv or sys.prefix == sys.base_prefix:
         raise ConfigError(
             "Local hearing needs the optional speech packages. Run 'uv sync --inexact --extra local-stt' "
-            "in the checkout, then 'uv run opticnerve setup --hearing'."
+            f"in the checkout, then 'uv run {cli_name()} setup --hearing'."
         )
     print("Installing the optional local speech software in the bridge's Python environment...", flush=True)
     project = paths.PACKAGE_DIR.parent
@@ -578,7 +579,7 @@ def save_answers(answers: SetupAnswers, current_store: str) -> None:
         secret_store.save(name, value, answers.store)
 
 
-def next_steps(config: Config, command: str = "opticnerve") -> List[str]:
+def next_steps(config: Config, command: str) -> List[str]:
     lines = ["", "Next steps:"]
     width = max(len(command) for command, _ in NEXT_STEPS)
     lines.extend(f"  {step.replace('opticnerve', command, 1):<{width}}  # {purpose}" for step, purpose in NEXT_STEPS)
@@ -630,9 +631,9 @@ def run_setup(args: argparse.Namespace, *, product: ProductProfile | None = None
         for item in results:
             print(format_check(item, width))
         if any(item["status"] == "fail" for item in results):
-            print("\nFix the problems above, then run: opticnerve doctor --live")
+            print(f"\nFix the problems above, then run: {cli_name()} doctor --live")
             return 1
     if not args.non_interactive:
         setup_hearing(config, inherited, standalone=False)
-    print("\n".join(next_steps(config, product.name if product else "opticnerve")))
+    print("\n".join(next_steps(config, cli_name())))
     return 0

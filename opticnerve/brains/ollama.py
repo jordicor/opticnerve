@@ -578,6 +578,8 @@ def converse(config: Config, user_text: str, opts: argparse.Namespace, *, chatgp
         bool(vision["enabled"]),
         memory_text,
     )
+    if config.product_instructions:
+        system_prompt += f"\n\n{config.product_instructions}"
 
     messages: List[Dict[str, Any]] = [
         {"role": "system", "content": system_prompt},

@@ -36,6 +36,7 @@ import requests
 from . import paths
 from .config import Config, is_loopback_url
 from .errors import ConfigError
+from .launcher import cli_name
 from .proc import require_real_executable, run_capture
 from .secret_store import SECRET_NAMES
 from .security import mask_secret
@@ -139,7 +140,7 @@ def binary_path(config: Config) -> Path:
         return path
     path = installed_binary_path()
     if not path.is_file():
-        raise ConfigError(f"go2rtc is not installed ({path} is missing). Run: opticnerve go2rtc install")
+        raise ConfigError(f"go2rtc is not installed ({path} is missing). Run: {cli_name()} go2rtc install")
     return path
 
 
@@ -211,7 +212,7 @@ def install(config: Config, force: bool = False) -> Dict[str, Any]:
         }
     record = running_record()
     if record is not None:
-        raise RuntimeError(f"go2rtc is running (pid {record.pid}). Stop it first: opticnerve go2rtc stop")
+        raise RuntimeError(f"go2rtc is running (pid {record.pid}). Stop it first: {cli_name()} go2rtc stop")
 
     target.parent.mkdir(parents=True, exist_ok=True)
     download = paths.runtime_dir() / f"{asset}.download"
@@ -459,7 +460,7 @@ def start(
     record = read_pid_record()
     if record is not None:
         if is_same_process(record):
-            raise RuntimeError(f"go2rtc is already running (pid {record.pid}). Stop it first: opticnerve go2rtc stop")
+            raise RuntimeError(f"go2rtc is already running (pid {record.pid}). Stop it first: {cli_name()} go2rtc stop")
         pid_file().unlink()
     if api_answers(config):
         raise RuntimeError(
@@ -527,7 +528,14 @@ def stream_summary(streams: Dict[str, Any]) -> Dict[str, List[str]]:
     }
 
 
-def status(config: Config) -> Dict[str, Any]:
+@lru_cache(maxsize=4)
+def _installed_version(binary: Path, mtime_ns: int, size: int) -> str:
+    """Polling the panel starts the version process once per installed binary revision."""
+    return binary_version(binary)
+
+
+def local_status(config: Config) -> Dict[str, Any]:
+    """Read the installation and managed process without opening the streams API."""
     report: Dict[str, Any] = {"binary": None, "version": None}
     try:
         binary = binary_path(config)
@@ -535,10 +543,16 @@ def status(config: Config) -> Dict[str, Any]:
         report["binary_error"] = str(exc)
     else:
         report["binary"] = str(binary)
-        report["version"] = binary_version(binary)
+        stat = binary.stat()
+        report["version"] = _installed_version(binary, stat.st_mtime_ns, stat.st_size)
     record = read_pid_record()
     report["pid"] = record.pid if record else None
     report["running"] = record is not None and is_same_process(record)
+    return report
+
+
+def status(config: Config) -> Dict[str, Any]:
+    report = local_status(config)
     report["url"] = config.go2rtc_url
     report["api"] = api_answers(config)
     report["streams"] = stream_summary(go2rtc_status(config)) if report["api"] else None
@@ -551,5 +565,5 @@ def logs(config: Config, lines: int = 50) -> str:
         raise ConfigError("--lines must be greater than 0")
     path = log_file()
     if not path.is_file():
-        raise RuntimeError(f"No go2rtc log at {path} yet. Start it with: opticnerve go2rtc start")
+        raise RuntimeError(f"No go2rtc log at {path} yet. Start it with: {cli_name()} go2rtc start")
     return log_tail(path, lines)

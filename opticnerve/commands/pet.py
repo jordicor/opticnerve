@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 from ..body import AudioStream, Body, FrameStream, RecordingBody, body_lease
 from ..config import Config
 from ..errors import ConfigError
+from ..launcher import cli_name
 from ..media import parse_media_source, validate_source_file
 from ..pet.engine import WAKE_PICKUP_SECONDS, PetEngine, StreamInput, hatch, request_wake, wake_request_file
 from ..pet.faces import FaceWatch, yunet_detector
@@ -30,17 +31,19 @@ STOP_SIGNALS = ("SIGTERM", "SIGHUP", "SIGBREAK")
 
 AnyBody = Union[Body, RecordingBody]
 
-PET_HELP = (
-    "Run the always-on pet: it watches and listens with cheap local senses (no LLM; frames and audio never leave "
-    "this machine) and reacts with gestures, sounds and phrases from data/behaviors.json. Prints one JSON object "
-    "per line. "
-    "--privacy-sleep (needs OPTICNERVE_QUIET_HOURS and the native extra) turns on the camera's privacy mode while the "
-    "pet sleeps during quiet hours; privacy mode stops the camera's video AND audio, so the pet can then be woken "
-    "only by the end of quiet hours or by 'opticnerve pet-wake', never by noise, light or people. "
-    "Stop it with Ctrl-C, SIGTERM, SIGHUP or (Windows) Ctrl-Break: it finishes the current move, raises its head "
-    "and turns privacy mode off before exiting. A killed process (SIGKILL, Task Manager) or a closed Windows "
-    "console window cannot clean up, and may leave privacy mode on."
-)
+
+def pet_help() -> str:
+    return (
+        "Run the always-on pet: it watches and listens with cheap local senses (no LLM; frames and audio never leave "
+        "this machine) and reacts with gestures, sounds and phrases from data/behaviors.json. Prints one JSON object "
+        "per line. "
+        "--privacy-sleep (needs OPTICNERVE_QUIET_HOURS and the native extra) turns on the camera's privacy mode while the "
+        "pet sleeps during quiet hours; privacy mode stops the camera's video AND audio, so the pet can then be woken "
+        f"only by the end of quiet hours or by '{cli_name()} pet-wake', never by noise, light or people. "
+        "Stop it with Ctrl-C, SIGTERM, SIGHUP or (Windows) Ctrl-Break: it finishes the current move, raises its head "
+        "and turns privacy mode off before exiting. A killed process (SIGKILL, Task Manager) or a closed Windows "
+        "console window cannot clean up, and may leave privacy mode on."
+    )
 
 
 def _positive_minutes(value: float, flag: str) -> float:
@@ -113,10 +116,10 @@ def _dry_run_privacy(enabled: bool) -> Dict[str, Any]:
 
 
 @contextmanager
-def stop_on_signals(engine: PetEngine) -> Iterator[None]:
-    """Turn STOP_SIGNALS into a normal engine stop (their default kills the process without any
-    cleanup), then put the previous handlers back. A signal the parent chose to ignore (nohup
-    ignores SIGHUP) stays ignored."""
+def stop_on_signals(engine: Any) -> Iterator[None]:
+    """Turn STOP_SIGNALS into a normal stop of ``engine`` (its stop_from_signal(name): a pet engine, or a
+    conversation's) instead of their default, which kills the process without any cleanup, then put the
+    previous handlers back. A signal the parent chose to ignore (nohup ignores SIGHUP) stays ignored."""
 
     def handler(signum: int, frame: Any) -> None:
         engine.stop_from_signal(signal.Signals(signum).name)
@@ -187,7 +190,7 @@ def cmd_pet_wake(config: Config, args: argparse.Namespace) -> None:
 
 
 def register(sub: Any) -> None:
-    pet_p = command(sub, "pet", PET_HELP, cmd_pet)
+    pet_p = command(sub, "pet", pet_help(), cmd_pet)
     pet_p.add_argument(
         "--dry-run",
         action="store_true",

@@ -24,7 +24,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from ..ai_json import parse_ai_json
 from ..pet.faces import Face, FaceWatch, Sighting, face_direction
 from ..pet.pictures import STREAM_LAG_SECONDS, jpeg
-from ..ptz import position_degrees
 from .camera_model import CameraModel
 
 # Five stops 0.4 apart (about 68 degrees) cover the whole turn with the lens' wide view.
@@ -85,11 +84,10 @@ def sweep_order(pan: float, last_seen: Optional[float] = None) -> Tuple[float, .
     return first + tuple(stop for stop in ordered if stop not in first)
 
 
-def seek_prompt(stops: Sequence[float]) -> str:
+def seek_prompt(stops: Sequence[float], model: CameraModel) -> str:
     pictures: List[Dict[str, Any]] = []
     for index, pan in enumerate(stops):
-        degrees, _ = position_degrees(pan, SEEK_TILT)
-        pictures.append({"picture": index, "pan": pan, "degrees_from_center": degrees})
+        pictures.append({"picture": index, "pan": pan, "degrees_from_center": round(pan * model.pan_deg)})
     return json.dumps({"pictures": pictures})
 
 
@@ -109,10 +107,10 @@ def parse_seek(raw: str, count: int) -> Optional[int]:
     return person
 
 
-def ask_brain(brain: Any, stops: Sequence[float], frames: Sequence[bytes]) -> Optional[int]:
+def ask_brain(brain: Any, stops: Sequence[float], frames: Sequence[bytes], model: CameraModel) -> Optional[int]:
     """Which of the frames (one per stop) shows a person, or None."""
     images = [base64.b64encode(frame).decode("ascii") for frame in frames]
-    return parse_seek(brain.think(SEEK_INSTRUCTIONS, seek_prompt(stops), images), len(frames))
+    return parse_seek(brain.think(SEEK_INSTRUCTIONS, seek_prompt(stops, model), images), len(frames))
 
 
 class Sweep:
@@ -206,7 +204,7 @@ def look_around(
                 break
     if found is None and brain is not None and sweep.pictures:
         check_vision()
-        index = ask_brain(brain, sweep.stops, sweep.pictures)
+        index = ask_brain(brain, sweep.stops, sweep.pictures, model)
         if index is not None:
             found = Found(pan=sweep.stops[index], tilt=SEEK_TILT, picture=sweep.pictures[index], how="brain")
     if found is not None:

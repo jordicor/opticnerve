@@ -17,6 +17,7 @@ from . import paths
 from .config import Config
 from .errors import ConfigError
 from .files import exclusive_lock, write_atomic
+from .launcher import cli_name
 from .personas import active_persona
 from .speaker import send_audio_go2rtc
 from .voice import fetch_elevenlabs_speech
@@ -139,7 +140,7 @@ def phrase_audio(config: Config, name: str) -> Path:
 
         return babble_path(config, text)
     if not phrase_is_cached(config, name):
-        raise ConfigError(f"Phrase '{name}' is not cached for this voice. Run: opticnerve phrase-build --only {name}")
+        raise ConfigError(f"Phrase '{name}' is not cached for this voice. Run: {cli_name()} phrase-build --only {name}")
     return phrase_mp3_path(config, name)
 
 

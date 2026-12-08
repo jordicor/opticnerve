@@ -18,16 +18,17 @@ import tempfile
 import threading
 import zipfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Sequence
+from typing import Any, Callable, Dict, List, Sequence
 
 from . import paths
 from .errors import ConfigError
+from .launcher import cli_name
 
 MODELS_DIR = "models"
 DOWNLOAD_TIMEOUT_SECONDS = 60
 DOWNLOAD_CHUNK_BYTES = 1 << 16
-FETCH_HINT = "opticnerve models fetch"
 
 
 @dataclass(frozen=True)
@@ -105,14 +106,20 @@ def model_path(name: str) -> Path:
         if path in _verified:
             return path
         if not path.is_file():
-            raise ConfigError(f"The {name} model is not installed ({model.purpose}). Run: {FETCH_HINT}")
+            raise ConfigError(f"The {name} model is not installed ({model.purpose}). Run: {cli_name()} models fetch")
         actual = file_sha256(path)
         if actual != model.sha256:
             raise ConfigError(
-                f"The {name} model file {path} does not match its pinned SHA-256 (got {actual}). Delete it and run: {FETCH_HINT}"
+                f"The {name} model file {path} does not match its pinned SHA-256 (got {actual}). Delete it and run: {cli_name()} models fetch"
             )
         _verified.add(path)
         return path
+
+
+@lru_cache(maxsize=16)
+def _status_hash(path: Path, size: int, mtime_ns: int) -> str:
+    """The panel polls status while a download runs. Hash each installed revision once."""
+    return file_sha256(path)
 
 
 def model_status(name: str) -> Dict[str, Any]:
@@ -120,7 +127,8 @@ def model_status(name: str) -> Dict[str, Any]:
     path = models_dir() / model.filename
     status = "missing"
     if path.is_file():
-        status = "ok" if file_sha256(path) == model.sha256 else "changed"
+        stat = path.stat()
+        status = "ok" if _status_hash(path, stat.st_size, stat.st_mtime_ns) == model.sha256 else "changed"
     return {
         "name": model.name,
         "file": str(path),
@@ -133,7 +141,7 @@ def model_status(name: str) -> Dict[str, Any]:
     }
 
 
-def fetch_model(name: str, *, get: Any = None) -> Dict[str, Any]:
+def fetch_model(name: str, *, get: Any = None, progress: Callable[[float], None] | None = None) -> Dict[str, Any]:
     """Download one model unless it is already installed and intact; the file appears only once its hash matches."""
     model = model_file(name)
     target = models_dir() / model.filename
@@ -151,7 +159,9 @@ def fetch_model(name: str, *, get: Any = None) -> Dict[str, Any]:
         if model.member:
             # The zip goes to a temporary file the system deletes even if this process is killed.
             with tempfile.TemporaryFile() as archive:
-                _download(model.url, archive, model.archive_sha256, f"the {name} model archive", get)
+                _download(
+                    model.url, archive, model.archive_sha256, f"the {name} model archive", get, model.archive_size, progress
+                )
                 archive.seek(0)
                 digest = hashlib.sha256()
                 with zipfile.ZipFile(archive) as bundle, bundle.open(model.member) as source, partial.open("wb") as handle:
@@ -165,7 +175,7 @@ def fetch_model(name: str, *, get: Any = None) -> Dict[str, Any]:
                 )
         else:
             with partial.open("wb") as handle:
-                _download(model.url, handle, model.sha256, f"the {name} model", get)
+                _download(model.url, handle, model.sha256, f"the {name} model", get, model.size, progress)
         partial.replace(target)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -175,15 +185,21 @@ def fetch_model(name: str, *, get: Any = None) -> Dict[str, Any]:
     return {"name": name, "file": str(target), "fetched": True, "status": "ok", "sha256": model.sha256}
 
 
-def _download(url: str, handle: Any, sha256: str, what: str, get: Any) -> None:
+def _download(
+    url: str, handle: Any, sha256: str, what: str, get: Any, size: int, progress: Callable[[float], None] | None
+) -> None:
     """Download ``url`` into the open binary file ``handle`` and check its SHA-256."""
     digest = hashlib.sha256()
+    received = 0
     with get(url, stream=True, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
         if response.status_code >= 400:
             raise RuntimeError(f"Downloading {what} failed with HTTP {response.status_code}: {url}")
         for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_BYTES):
             handle.write(chunk)
             digest.update(chunk)
+            if progress is not None:
+                received += len(chunk)
+                progress(min(1.0, received / size))
     if digest.hexdigest() != sha256:
         raise RuntimeError(f"SHA-256 mismatch for {what}: expected {sha256}, got {digest.hexdigest()}. Nothing was kept.")
 

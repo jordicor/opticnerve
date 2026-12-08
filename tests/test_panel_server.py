@@ -39,6 +39,8 @@ class AddressTests(unittest.TestCase):
             self.assertFalse(tls.local_client(address), address)
 
     def test_container_requires_address_and_certificate_tracks_address(self):
+        from cryptography import x509
+
         with temp_home({"container": "test"}) as folder:
             with self.assertRaisesRegex(ConfigError, "OPTICNERVE_PANEL_ADDRESS"):
                 tls.address()
@@ -46,11 +48,11 @@ class AddressTests(unittest.TestCase):
                 tls.address()
             tls.context("192.168.1.5")
             path = folder / "panel" / "https.pem"
-            first = ssl.PEM_cert_to_DER_cert(path.read_text().split("-----BEGIN PRIVATE KEY-----")[0])
+            first = x509.load_pem_x509_certificate(path.read_bytes())
             tls.context("192.168.1.5")
-            self.assertEqual(first, ssl.PEM_cert_to_DER_cert(path.read_text().split("-----BEGIN PRIVATE KEY-----")[0]))
+            self.assertEqual(first, x509.load_pem_x509_certificate(path.read_bytes()))
             tls.context("192.168.1.6")
-            self.assertNotEqual(first, ssl.PEM_cert_to_DER_cert(path.read_text().split("-----BEGIN PRIVATE KEY-----")[0]))
+            self.assertNotEqual(first, x509.load_pem_x509_certificate(path.read_bytes()))
 
 
 class ServerTests(unittest.TestCase):

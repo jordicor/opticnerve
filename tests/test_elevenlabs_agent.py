@@ -15,7 +15,7 @@ from opticnerve.realtime import ToolSpec, create_provider
 from opticnerve.realtime.elevenlabs import ElevenLabsAgent, agent_llms, client_tool, llm_label, tool_parameters
 from opticnerve.spoken_languages import AGENT_LANGUAGES
 
-from .helpers import temp_home
+from .helpers import AsyncTestCase, temp_home
 
 MOVE = ToolSpec(
     "camera_move",
@@ -337,7 +337,7 @@ class SetupTests(unittest.TestCase):
         )
 
 
-class ConversationTests(unittest.IsolatedAsyncioTestCase):
+class ConversationTests(AsyncTestCase):
     """The WebSocket protocol against a local stand-in for ElevenLabs."""
 
     async def asyncSetUp(self):

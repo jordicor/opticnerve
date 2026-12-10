@@ -14,7 +14,7 @@ from opticnerve.realtime.continuity import HISTORY_BYTES, recent_history
 from opticnerve.realtime.openai_live import OpenAILive
 from opticnerve.realtime.session import RealtimeSession
 
-from .helpers import phone_audio_state, temp_home
+from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_companion_views import PhoneCamera
 from .test_realtime import MIC_RATE, FakeMic, FakeOut, FakeProvider, square
 
@@ -47,10 +47,12 @@ class RenewingFake(FakeProvider):
         return self.final_usage
 
 
-class ContinuityTests(unittest.IsolatedAsyncioTestCase):
+class ContinuityTests(AsyncTestCase):
     async def asyncSetUp(self):
         self.enterContext(temp_home())
         self.enterContext(patch.object(session_module, "RENEW_QUIET_SECONDS", 0.03))
+        self.enterContext(patch.object(session_module, "PUMP_POLL_SECONDS", 0.01))
+        self.enterContext(patch.object(session_module, "TICK_SECONDS", 0.01))
         self.config = Config.load()
         self.body = RecordingBody(self.config, time_scale=0)
         self.mic, self.out = FakeMic([], end=False), FakeOut()
@@ -159,10 +161,10 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.out.speaking_flag = True
         blocker = asyncio.Event()
         session._start_background(blocker.wait())
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.08)
         self.assertFalse(self.first.closed)
         self.out.speaking_flag = False
-        await asyncio.sleep(0.2)
+        await asyncio.sleep(0.08)
         self.assertFalse(self.first.closed)
         blocker.set()
         await self.wait_until(lambda: session.stats["renewed"] == 1)
@@ -174,7 +176,7 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
         session = self.make(companion=companion)
         await self.start(session)
         self.first.session_deadline = time.monotonic() + 10
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.08)
         self.assertFalse(self.first.closed)
         self.assertIs(companion._approval, request)
         request.deadline = time.monotonic() - 1
@@ -195,10 +197,10 @@ class ContinuityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.stats["renewed"], 0)
 
     async def test_configured_limit_is_not_extended_by_renewal(self):
-        session = self.make(max_minutes=0.02)
+        session = self.make(max_minutes=0.005)
         task = await self.start(session)
         # The provider's session ends before the conversation's limit, however late the test gets here.
-        self.first.session_deadline = session._connected_at + 0.5
+        self.first.session_deadline = session._connected_at + 0.1
         result = await asyncio.wait_for(task, 3)
         self.assertEqual(result["reason"], "max_minutes")
         self.assertEqual(result["renewed"], 1)

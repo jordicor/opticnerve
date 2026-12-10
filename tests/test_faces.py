@@ -771,51 +771,55 @@ class ContextAndGazeTests(unittest.TestCase):
                 return super().look_at(pan, tilt, speed)
 
         body, watch = SlowBody(), FaceWatch()
-        keeper = GazeKeeper(body, watch, [].append, model=C210)
-        keeper.start()
-        try:
-            keeper.begin()
-            watch.publish(
-                Sighting(time.monotonic(), (Face(x=0.75, y=0.4, width=0.1, height=0.2, score=0.9, yaw_ratio=0.0),), (0.0, 0.0))
-            )
-            self.assertTrue(turning.wait(3))
-            ended = threading.Thread(target=keeper.end)
-            ended.start()
-            ended.join(0.3)
-            self.assertTrue(ended.is_alive(), "the head is still turning: not the pet's yet")
-            finish.set()
-            ended.join(3)
-            self.assertFalse(ended.is_alive())
-            looks = len(body.looks)
-            time.sleep(0.5)
-            self.assertEqual(len(body.looks), looks, "no turn after end()")
-        finally:
-            finish.set()
-            keeper.close()
+        with patch("opticnerve.live.GAZE_POLL_SECONDS", 0.01):
+            keeper = GazeKeeper(body, watch, [].append, model=C210)
+            keeper.start()
+            try:
+                keeper.begin()
+                watch.publish(
+                    Sighting(
+                        time.monotonic(), (Face(x=0.75, y=0.4, width=0.1, height=0.2, score=0.9, yaw_ratio=0.0),), (0.0, 0.0)
+                    )
+                )
+                self.assertTrue(turning.wait(3))
+                ended = threading.Thread(target=keeper.end)
+                ended.start()
+                ended.join(0.08)
+                self.assertTrue(ended.is_alive(), "the head is still turning: not the pet's yet")
+                finish.set()
+                ended.join(3)
+                self.assertFalse(ended.is_alive())
+                looks = len(body.looks)
+                time.sleep(0.08)
+                self.assertEqual(len(body.looks), looks, "no turn after end()")
+            finally:
+                finish.set()
+                keeper.close()
 
     def test_the_gaze_turns_to_an_off_center_face_only_during_a_conversation(self):
         body = GazeBody()
         watch = FaceWatch()
         records: List[dict] = []
-        keeper = GazeKeeper(body, watch, records.append, model=C210)
-        keeper.start()
-        try:
-            off = Face(x=0.75, y=0.4, width=0.1, height=0.2, score=0.9, yaw_ratio=0.0)
-            watch.publish(Sighting(time.monotonic(), (off,), (0.0, 0.0)))
-            time.sleep(0.5)
-            self.assertEqual(body.looks, [], "no conversation: the gaze stays")
-            keeper.begin()
-            watch.publish(Sighting(time.monotonic(), (off,), (0.0, 0.0)))
-            deadline = time.monotonic() + 3.0
-            while not body.looks and time.monotonic() < deadline:
-                time.sleep(0.05)
-            self.assertEqual(len(body.looks), 1)
-            self.assertLess(body.looks[0][0], 0.0, "the face is to the right of the picture: a lower pan")
-            keeper.end()
-            with keeper.hold():
+        with patch("opticnerve.live.GAZE_POLL_SECONDS", 0.01):
+            keeper = GazeKeeper(body, watch, records.append, model=C210)
+            keeper.start()
+            try:
+                off = Face(x=0.75, y=0.4, width=0.1, height=0.2, score=0.9, yaw_ratio=0.0)
+                watch.publish(Sighting(time.monotonic(), (off,), (0.0, 0.0)))
+                time.sleep(0.08)
+                self.assertEqual(body.looks, [], "no conversation: the gaze stays")
                 keeper.begin()
                 watch.publish(Sighting(time.monotonic(), (off,), (0.0, 0.0)))
-                time.sleep(0.5)
-                self.assertEqual(len(body.looks), 1, "held while a search drives the head: no turn")
-        finally:
-            keeper.close()
+                deadline = time.monotonic() + 3.0
+                while not body.looks and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(len(body.looks), 1)
+                self.assertLess(body.looks[0][0], 0.0, "the face is to the right of the picture: a lower pan")
+                keeper.end()
+                with keeper.hold():
+                    keeper.begin()
+                    watch.publish(Sighting(time.monotonic(), (off,), (0.0, 0.0)))
+                    time.sleep(0.08)
+                    self.assertEqual(len(body.looks), 1, "held while a search drives the head: no turn")
+            finally:
+                keeper.close()

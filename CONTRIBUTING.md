@@ -10,8 +10,11 @@ git clone <repo-url> && cd opticnerve
 uv sync --all-extras --group dev
 uv run python -m unittest discover -s . -p "test_*.py" -t .
 uv run ruff check opticnerve tests
-uv run ruff format opticnerve tests
 ```
+
+Run focused tests for the behavior you change; the commands above are the full engine checks.
+Format only changed files. Broaden testing for shared behavior or unresolved failures, and report
+what was actually checked. Documentation-only edits do not require the full suite.
 
 You do not need a camera for most work:
 
@@ -19,14 +22,14 @@ You do not need a camera for most work:
   replay it with `--video-source loop-file:clip.mp4`.
 - `--dry-run` runs behaviors, games and agents with a recording body that logs
   every action instead of moving or speaking.
-- Unit tests never touch hardware or the network.
+- Offline tests may use localhost sockets, but never real hardware, external providers or the OS keyring.
 
 ## Style
 
 - Code, identifiers, strings and comments in US English.
 - **Fail fast.** Raise `ConfigError` with an actionable message for user or
   configuration mistakes and `RuntimeError` for runtime failures. No silent
-  fallbacks, retry loops or compatibility shims.
+  fallbacks or compatibility shims. A new recovery or retry path needs a concrete reason and the owner's approval.
 - Optional dependencies are imported lazily with an install hint.
 - Timers, rules, scores and randomness live in code (seedable), never inside an LLM.
 - Mask anything that may contain credentials (`security.mask_secret`).

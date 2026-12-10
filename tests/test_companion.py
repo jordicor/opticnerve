@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from opticnerve.companion.audio import PhoneMicrophone, PhoneSpeaker
 from opticnerve.companion.contract import PROTOCOL_VERSION
-from opticnerve.companion.preferences import Verdict
+from opticnerve.companion.preferences import Reviewer, Verdict
 from opticnerve.companion.recording_voice import RecordingPhrase, RecordingState
 from opticnerve.companion.remote import (
     PhonePeer,
@@ -31,8 +31,9 @@ from opticnerve.config import Config
 from opticnerve.errors import ConfigError
 from opticnerve.live import Attention
 from opticnerve.realtime import ToolSpec
+from opticnerve.spoken_languages import LANGUAGES, configured, instruction
 
-from .helpers import phone_audio_state, temp_home
+from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_realtime import FakeProvider, square
 
 JPEG = b"\xff\xd8test\xff\xd9"
@@ -107,10 +108,10 @@ class ValidationTests(unittest.TestCase):
                 with self.assertRaises(ConfigError):
                     export_pairing(path, url, "t" * 40)
             self.assertFalse(path.exists())
-            export_pairing(path, "wss://example.com/session", "t" * 40)
-            self.assertEqual(
-                json.loads(path.read_text()), {"version": PROTOCOL_VERSION, "url": "wss://example.com/session", "token": "t" * 40}
-            )
+            for version in (PROTOCOL_VERSION, PROTOCOL_VERSION + 1):
+                with patch("opticnerve.companion.server.PROTOCOL_VERSION", version):
+                    export_pairing(path, "wss://example.com/session", "t" * 40)
+                self.assertEqual(json.loads(path.read_text()), {"url": "wss://example.com/session", "token": "t" * 40})
 
     def test_motion_limits_and_stale_remote_recording(self):
         for args in (
@@ -422,7 +423,7 @@ class StartupTests(unittest.TestCase):
             self.assertEqual(server._searcher(auto)("weather"), "weather | the language of the question")
 
 
-class PeerTests(unittest.IsolatedAsyncioTestCase):
+class PeerTests(AsyncTestCase):
     async def test_camera_requests_carry_the_server_clock_instead_of_the_wall_clock(self):
         class Socket:
             def __init__(self):
@@ -444,7 +445,7 @@ class PeerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await request, {"state_age_seconds": 0.1})
 
 
-class SpeakerTests(unittest.IsolatedAsyncioTestCase):
+class SpeakerTests(AsyncTestCase):
     async def test_the_model_softens_the_phone_voice_and_the_setting_is_kept(self):
         from opticnerve.live import VoiceVolume
 
@@ -536,12 +537,18 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
             await pump
 
 
-class ServerTests(unittest.IsolatedAsyncioTestCase):
+class ServerTests(AsyncTestCase):
     async def asyncSetUp(self):
         from websockets.asyncio.server import serve
 
         self.enterContext(temp_home())
         self.enterContext(patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0.0))
+        self.enterContext(patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01))
+        self.enterContext(patch("opticnerve.realtime.session.TICK_SECONDS", 0.01))
+        self.enterContext(patch("opticnerve.companion.server.HEARTBEAT_SECONDS", 0.08))
+        self.enterContext(
+            patch.dict("opticnerve.companion.preferences.REVIEWERS", fake=Reviewer("gemini", "fake-reviewer", "low"))
+        )
         self.enterContext(
             patch(
                 "opticnerve.companion.server.prepare_attention",
@@ -833,7 +840,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
         def slow_move(direction, seconds, speed):
             # Long enough for a second call of the same reply to queue behind it, as a real gimbal turn is.
-            time.sleep(0.2)
+            time.sleep(0.06)
             moving.append(direction)
             return {"stopped": True}
 
@@ -1285,7 +1292,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.languages_used, ["de"])
         self.assertEqual(self.reviewed, [("fake:one", "Introduce yourself as a World of Warcraft elf.")])
         instructions = self.providers[0].connected[0][0]
-        self.assertIn("Speak German, whatever language people speak to you", instructions)
+        self.assertIn(instruction(LANGUAGES["de"], configured("en")), instructions)
         self.assertIn("Introduce yourself as a World of Warcraft elf.", instructions)
         # After the companion's own instructions, which they may color but not change; the language holds after both.
         self.assertLess(instructions.index("camera operator"), instructions.index("[custom instructions "))
@@ -1321,6 +1328,24 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(answer["ok"])
             self.assertIn(error, answer["error"])
         self.assertEqual((len(self.reviewed), len(self.providers)), (1, 1))
+        await client.close()
+
+    async def test_cached_instructions_cannot_bypass_a_missing_reviewer(self):
+        self.app.brains.append({"id": "xai:test", "provider": "xai", "model": "test", "vision": False})
+        self.verdicts.append(Verdict(True, ""))
+        client = await self.connect()
+        await self.receive(client, "ready")
+        await client.send(
+            json.dumps({"type": "review_custom_instructions", "id": "save", "text": "Be kind.", "brain": "fake:one"})
+        )
+        self.assertTrue((await self.receive(client, "custom_instructions_review"))["accepted"])
+        await client.send(self.start(custom_instructions="Be kind.", brain="xai:test"))
+        failed = await self.receive(client, "custom_instructions_review")
+        self.assertFalse(failed["ok"])
+        self.assertIn("No model checks custom instructions", failed["error"])
+        await self.receive(client, "voice_ended")
+        self.assertFalse(self.providers)
+        self.assertEqual(len(self.reviewed), 1)
         await client.close()
 
     async def test_a_failed_check_at_start_is_shown_and_never_counts_as_accepted(self):
@@ -1379,7 +1404,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             while len(calls) < 4:
                 await self.receive(client, "camera_status")
         self.assertFalse(self.camera.closed)
-        with patch("opticnerve.companion.server.STALE_CAMERA_SECONDS", 1.5):
+        with patch("opticnerve.companion.server.STALE_CAMERA_SECONDS", 0.25):
 
             def dead():
                 raise RuntimeError("Phone camera state is stale or unavailable")
@@ -1395,7 +1420,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.camera.closed)
 
     async def test_idle_timeout_returns_to_name_waiting_without_closing_camera(self):
-        self.app.idle_timeout = 0.15
+        self.app.idle_timeout = 0.06
         client = await self.connect()
         await self.receive(client, "ready")
         await client.send(json.dumps({"type": "start", "ai_language": "auto", "custom_instructions": "", "vision": "off"}))

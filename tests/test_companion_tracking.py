@@ -209,9 +209,12 @@ class TrackingTests(unittest.TestCase):
     def test_a_previous_subject_report_cannot_confirm_a_new_selection(self):
         camera = NativeCamera()
         camera.stream_subject = False
+        camera._condition.wait = lambda timeout=None: False
         _, identity = camera.tracking_view()
-        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
-            camera.start_tracking(identity, [0.8, 0.8, 0.1, 0.1])
+        ticks = iter(i / 10 for i in range(200))
+        with patch("opticnerve.companion.wifi.time.monotonic", side_effect=lambda: next(ticks)):
+            with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+                camera.start_tracking(identity, [0.8, 0.8, 0.1, 0.1])
         self.assertFalse(camera.active)
 
     def test_stop_during_confirmation_does_not_report_tracking_success(self):

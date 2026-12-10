@@ -22,7 +22,7 @@ from opticnerve.gestures import load_gestures
 from opticnerve.mcp_server import CameraBody, build_server, client_registration, shell_join
 from opticnerve.ptz import PtzSession
 
-from .helpers import CAMERA_ENV, enroll_owner, temp_home
+from .helpers import CAMERA_ENV, AsyncTestCase, enroll_owner, temp_home
 
 try:
     from mcp import Client
@@ -415,7 +415,7 @@ class CameraBodyTests(BodyFixture, unittest.TestCase):
 
 
 @unittest.skipUnless(Client is not None, "needs the mcp extra: uv sync --extra mcp")
-class McpServerTests(BodyFixture, unittest.IsolatedAsyncioTestCase):
+class McpServerTests(BodyFixture, AsyncTestCase):
     async def test_pocket_exposes_bounded_detail_tool_without_opening_usb(self):
         from dataclasses import replace
 

@@ -463,13 +463,8 @@ class CliTests(unittest.TestCase):
         self.assertTrue(parser.parse_args(["go2rtc", "install", "--force"]).force)
         self.assertEqual(parser.parse_args(["go2rtc", "logs", "--lines", "7"]).lines, 7)
         self.assertIs(parser.parse_args(["go2rtc", "config"]).handler, go2rtc_commands.cmd_config)
-
-    def test_old_commands_are_gone(self):
-        parser = build_parser()
-        for argv in (["go2rtc-config"], ["go2rtc-status"], ["go2rtc"]):
-            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit):
-                    parser.parse_args(argv)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["go2rtc"])
 
     def test_install_with_custom_binary_exits_with_config_error(self):
         with temp_home({"OPTICNERVE_GO2RTC_BIN": "/opt/go2rtc"}):

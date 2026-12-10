@@ -16,7 +16,7 @@ from opticnerve.config import Config
 from opticnerve.errors import ConfigError
 from opticnerve.panel import devices, tls
 from opticnerve.panel.control import PanelControl, PanelError
-from opticnerve.panel.server import CSP, PanelServer
+from opticnerve.panel.server import _HTTP, CSP, PanelServer
 
 from .helpers import FakeKeyring, here_now, temp_home
 
@@ -56,8 +56,23 @@ class AddressTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with temp_home({"OPTICNERVE_PANEL_ADDRESS": "127.0.0.1"}) as folder:
+            tls.context("127.0.0.1")
+            cls._loopback_pem = (folder / "panel" / "https.pem").read_bytes()
+
     def setUp(self):
         self.folder = self.enterContext(temp_home({"OPTICNERVE_PANEL_ADDRESS": "127.0.0.1", alerts.TOKEN: ""}))
+        pem_path = self.folder / "panel" / "https.pem"
+        pem_path.parent.mkdir(parents=True, exist_ok=True)
+        pem_path.write_bytes(self._loopback_pem)
+        orig_hash = pin.hash_pin
+        self.enterContext(patch.object(pin, "hash_pin", lambda value, iterations=1000: orig_hash(value, iterations=iterations)))
+        serve_forever = _HTTP.serve_forever
+        self.enterContext(
+            patch.object(_HTTP, "serve_forever", lambda server, poll_interval=0.01: serve_forever(server, poll_interval))
+        )
         self.config = Config.load()
         self.owner = people.panel_owner("Sam", here_now())
         face = [[1.0] + [0.0] * (people.EMBEDDING_SIZE - 1)]

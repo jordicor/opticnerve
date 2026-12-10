@@ -88,6 +88,7 @@ class ZoomTests(unittest.TestCase):
     def test_ack_without_requested_readback_does_not_claim_success_or_retry(self):
         camera = ZoomCamera()
         camera.accept = False
+        camera._condition.wait = lambda timeout=None: False
         ticks = iter(i / 10 for i in range(200))
         with patch("opticnerve.companion.wifi.time.monotonic", side_effect=lambda: next(ticks)):
             with self.assertRaisesRegex(RuntimeError, "actual zoom may have changed"):
@@ -150,6 +151,7 @@ class ZoomTests(unittest.TestCase):
             return result
 
         camera._request = unchanged
+        camera._condition.wait = lambda timeout=None: False
         ticks = iter(i / 10 for i in range(200))
         with patch("opticnerve.companion.wifi.time.monotonic", side_effect=lambda: next(ticks)):
             with self.assertRaisesRegex(RuntimeError, "did not confirm"):

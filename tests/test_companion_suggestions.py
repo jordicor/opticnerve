@@ -18,7 +18,7 @@ from opticnerve.realtime import VisionState
 from opticnerve.realtime.session import RealtimeSession
 from opticnerve.realtime.tools import LOOK_TOOLS, VISION_TOOLS, ToolRunner
 
-from .helpers import temp_home
+from .helpers import AsyncTestCase, temp_home
 from .test_companion_views import PhoneCamera
 from .test_realtime import FakeMic, FakeOut, FakeProvider, end_after
 
@@ -29,6 +29,7 @@ def photo(width=1280, height=720, value=90, extension=".jpg") -> bytes:
 
 
 STILL = photo()
+EDITED = photo(2048, 1152, 200, ".png")
 
 
 class FakeEditor:
@@ -36,7 +37,7 @@ class FakeEditor:
     model = "fake-image-1"
 
     def __init__(self, picture=None, error=None):
-        self.picture = photo(2048, 1152, 200, ".png") if picture is None else picture
+        self.picture = EDITED if picture is None else picture
         self.error = error
         self.calls = []
         self.release = threading.Event()
@@ -198,9 +199,14 @@ class SuggestionToolTests(unittest.TestCase):
         self.assertNotIn("show_suggestion", [tool.name for tool in local.catalog([])])
 
 
-class SuggestionSessionTests(unittest.IsolatedAsyncioTestCase):
+class SuggestionSessionTests(AsyncTestCase):
     async def test_the_voice_model_is_told_when_the_picture_is_on_the_screen(self):
-        with temp_home(), patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0):
+        with (
+            temp_home(),
+            patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0),
+            patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01),
+            patch("opticnerve.realtime.session.TICK_SECONDS", 0.01),
+        ):
             config = Config.load()
             camera = SuggestionCamera()
             tools = CompanionTools(camera, "Mochi", suggestions=Suggestions(FakeEditor(), camera.show_suggestion))

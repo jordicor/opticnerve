@@ -107,13 +107,12 @@ REVIEW_INSTRUCTIONS = (
     "When you reject them, the reason says what is not allowed in one short, friendly sentence, in the language the "
     "custom instructions are written in."
 )
-# Changing the review or a reviewer changes every verdict's key, so each text is checked again under the new rules.
+# A policy change invalidates every verdict; a model change invalidates only that reviewer's verdicts.
 POLICY = hashlib.sha256(
     json.dumps(
         [
             REVIEW_INSTRUCTIONS,
             VERDICT_TOOL.parameters,
-            {key: [item.api, item.model, item.effort] for key, item in REVIEWERS.items()},
         ],
         sort_keys=True,
     ).encode()
@@ -321,7 +320,7 @@ async def review(reviewer: Reviewer, config: Config, text: str, agent: Callable[
 
 
 class Reviews:
-    """Verdicts already given, by policy and text (hashes only), in the bridge home: each text is checked once."""
+    """Verdicts by policy, reviewer and text (hashes only), kept in the bridge home."""
 
     def __init__(self):
         self.path = paths.runtime_dir() / STORE_NAME
@@ -336,16 +335,18 @@ class Reviews:
             self.verdicts = data
 
     @staticmethod
-    def key(text: str) -> str:
-        return hashlib.sha256(f"{POLICY}\0{text}".encode("utf-8")).hexdigest()
+    def key(text: str, reviewer: Reviewer) -> str:
+        value = json.dumps([POLICY, reviewer.api, reviewer.model, reviewer.effort, text])
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-    async def verdict(self, text: str, check: Callable[[], Awaitable[Verdict]]) -> Verdict:
-        """The stored verdict on ``text``, or the one ``check`` gives, stored for the next time."""
-        known = self.verdicts.get(self.key(text))
+    async def verdict(self, text: str, reviewer: Reviewer, check: Callable[[], Awaitable[Verdict]]) -> Verdict:
+        """Reuse a verdict from this reviewer, or check and store it for the next time."""
+        key = self.key(text, reviewer)
+        known = self.verdicts.get(key)
         if known is not None:
             return Verdict(known["accepted"], known["reason"])
         found = await check()
-        self.verdicts[self.key(text)] = {"accepted": found.accepted, "reason": found.reason}
+        self.verdicts[key] = {"accepted": found.accepted, "reason": found.reason}
         while len(self.verdicts) > MAX_STORED_VERDICTS:
             del self.verdicts[next(iter(self.verdicts))]
         write_atomic(self.path, json.dumps(self.verdicts, indent=1).encode("utf-8"))

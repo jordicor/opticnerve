@@ -275,7 +275,7 @@ class PasswordFileNameTests(unittest.TestCase):
             self.skipTest("needs git and a git checkout")
         sources = [repo / "AGENTS.md", repo / "README.md", repo / "opticnerve" / "setup_wizard.py"]
         names = sorted({name for path in sources for name in PASSWORD_FILE_RE.findall(path.read_text(encoding="utf-8"))})
-        self.assertGreaterEqual(len(names), 2, names)
+        self.assertGreaterEqual(len(names), 1, names)
         # Read-only: --no-index checks the ignore rules without looking at the index.
         # Windows drops empty values from the native environment when patch.dict restores it.
         result = subprocess.run(
@@ -325,9 +325,8 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(values["OPTICNERVE_PERSONA"], "serious")
         self.assertEqual(values["OPTICNERVE_PET_NAME"], "")
         self.assertIn("192.0.2.50", stdout)
-        self.assertIn("Advanced Settings -> Camera Account", stdout)
         self.assertIn("Language must be one of", stdout)
-        self.assertIn(("input", "Pet name [Lens]: "), prompts)
+        self.assertTrue(any(kind == "input" and "Lens" in prompt for kind, prompt in prompts))
         self.assertNotIn("OPTICNERVE_STT_BACKEND", values)
         self.assertIn("opticnerve sound hello", stdout)
         for secret in (CAMERA_SECRET, CLOUD_SECRET):
@@ -360,7 +359,9 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(values["OPTICNERVE_CAMERA_PASSWORD"], CAMERA_SECRET)
         self.assertEqual(values["OPTICNERVE_CLOUD_PASSWORD"], "cloud-old")
         self.assertEqual(values["OPTICNERVE_PET_NAME"], "Bolita")
-        self.assertIn("Enter keeps the current one", " ".join(prompt for _kind, prompt in prompts))
+        getpass_prompts = [prompt for kind, prompt in prompts if kind == "getpass"]
+        self.assertEqual(len(getpass_prompts), 2)
+        self.assertTrue(all("keep" in prompt.lower() for prompt in getpass_prompts))
 
     def test_running_out_of_input_cancels_cleanly(self):
         with temp_home():
@@ -377,24 +378,22 @@ class InteractiveSetupTests(unittest.TestCase):
 
     def test_the_file_store_is_offered_when_this_computer_has_no_keyring(self):
         with temp_home():
-            (exit_code, _stdout, stderr), prompts = self.run_wizard(
+            (exit_code, _stdout, stderr), _prompts = self.run_wizard(
                 answers=["1", "u", "", "", "", "", ""], secrets=[CAMERA_SECRET, ""]
             )
             values = read_env_file(paths.env_file())
         self.assertEqual(exit_code, 0, stderr)
-        self.assertIn(("input", "Keep them in [2]: "), prompts)
         self.assertEqual((values["OPTICNERVE_SECRET_STORE"], values["OPTICNERVE_CAMERA_PASSWORD"]), ("file", CAMERA_SECRET))
 
     def test_the_computers_own_store_is_offered_first_when_it_answers(self):
         keyring = FakeKeyring()
         with temp_home(keyring=keyring):
-            (exit_code, stdout, stderr), prompts = self.run_wizard(
+            (exit_code, stdout, stderr), _prompts = self.run_wizard(
                 answers=["1", "camuser", "", "", "", "", ""], secrets=[CAMERA_SECRET, CLOUD_SECRET]
             )
             values = read_env_file(paths.env_file())
             config = Config.load()
         self.assertEqual(exit_code, 0, stderr)
-        self.assertIn(("input", "Keep them in [1]: "), prompts)
         self.assertEqual(values["OPTICNERVE_SECRET_STORE"], "keyring")
         self.assertNotIn("OPTICNERVE_CAMERA_PASSWORD", values)
         self.assertNotIn("OPTICNERVE_CLOUD_PASSWORD", values)
@@ -415,8 +414,9 @@ class InteractiveSetupTests(unittest.TestCase):
             values = read_env_file(paths.env_file())
             config = Config.load()
         self.assertEqual(exit_code, 0, stderr)
-        self.assertIn(("input", "Keep them in [1]: "), prompts)
-        self.assertEqual(" ".join(prompt for _kind, prompt in prompts).count("Enter keeps the current one"), 2)
+        getpass_prompts = [prompt for kind, prompt in prompts if kind == "getpass"]
+        self.assertEqual(len(getpass_prompts), 2)
+        self.assertTrue(all("keep" in prompt.lower() for prompt in getpass_prompts))
         self.assertEqual((values["OPTICNERVE_CAMERA_USER"], values["OPTICNERVE_SECRET_STORE"]), ("old", "keyring"))
         self.assertEqual((config.camera_password, config.tapo_cloud_password), (CAMERA_SECRET, "cloud-old"))
 

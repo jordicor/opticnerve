@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, List, Optional
 from unittest.mock import MagicMock, patch
 
@@ -1140,6 +1141,7 @@ class GuardianPersonaTests(MindTestCase):
         self.assertNotIn("Never promise", mind_instructions(self.config, load_catalog(self.config)))
 
 
+@lru_cache(maxsize=8)
 def scene_jpeg(with_sofa: bool = True, gray: bool = False) -> bytes:
     return jpeg(scene_frame(with_sofa, gray))
 
@@ -1198,8 +1200,7 @@ class PanoramaMindTests(MindTestCase):
         action = self.act("scan")
         action["action"]["coverage"] = "full"
         mind, brain, engine, body, records, clock = self.mind([action], [scene_jpeg(gray=True)], NIGHT)
-        with patch("opticnerve.mind.panorama.panorama_picture", return_value=b"picture"):
-            mind.turn("timer")
+        mind.turn("timer")
         steps = engine.performed[0][1]
         self.assertEqual(len(steps), 28)
         tilts = sorted({step.value["tilt"] for step in steps})
@@ -1210,8 +1211,13 @@ class PanoramaMindTests(MindTestCase):
 
     def setUp(self) -> None:
         super().setUp()
-        from opticnerve.mind.camera_model import C210
+        from opticnerve.mind.camera_model import C210, Pose
         from opticnerve.mind.panorama import Panorama, Tile
+
+        def no_features(frames, model, **_kwargs):
+            for frame in frames:
+                frame.pose = Pose(*model.head_angles(frame.pan, frame.tilt, frame.approach))
+            return {"pairs": 0, "refined": 0, "median_px_before": None, "median_px_after": None}
 
         self.Tile = Tile
         self.panorama = Panorama(C210, "")
@@ -1221,6 +1227,8 @@ class PanoramaMindTests(MindTestCase):
         self.enterContext(patch("opticnerve.pet.faces.yunet_detector", return_value=None))
         self.enterContext(patch("opticnerve.mind.panorama.StillCamera", FakeStillCamera))
         self.enterContext(patch("opticnerve.mind.panorama.capture_stop", side_effect=self.capture))
+        self.enterContext(patch("opticnerve.mind.panorama.panorama_picture", return_value=b"picture"))
+        self.enterContext(patch("opticnerve.mind.panorama.refine_poses", side_effect=no_features))
         self.now_frame = scene_frame()
         self.enterContext(patch("opticnerve.pet.pictures.fresh_frame", side_effect=lambda body: (0.0, self.now_frame)))
 

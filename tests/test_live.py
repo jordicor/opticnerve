@@ -718,7 +718,7 @@ class SilentRepliesTests(unittest.TestCase):
         self.events: List[Any] = []
 
     def replies(self, **options: Any) -> SilentReplies:
-        options.setdefault("idle_timeout", 0.3)
+        options.setdefault("idle_timeout", 0.08)
         replies = SilentReplies(
             engine=self.engine,
             body=self.body,
@@ -820,7 +820,7 @@ class SilentRepliesTests(unittest.TestCase):
         self.body.since = 0.1
         attention.on_look = None
         self.mic.hear(b"V motor", ago=1.0)
-        time.sleep(0.3)
+        time.sleep(0.08)
         self.finish(replies)
         self.assertEqual((attention.heard, self.engine.calls), ([], ["stop"]))
 
@@ -850,12 +850,12 @@ class SilentRepliesTests(unittest.TestCase):
 
         self.body.on_gesture = talk_on
         with patch("opticnerve.live.LISTEN_GESTURE_SECONDS", 0.0):
-            replies = self.replies(attention=FakeAttention(looking=True), idle_timeout=0.5)
+            replies = self.replies(attention=FakeAttention(looking=True), idle_timeout=0.15)
             self.mic.hear(b"V hello")
             self.assertTrue(wait_for(lambda: self.of_type("reply")))
             self.body.moving_now = True
             self.mic.hear(b"V hello")  # heard while the head moves: never a voice
-            time.sleep(0.3)
+            time.sleep(0.08)
             self.finish(replies)
         self.assertEqual(self.body.gestures[0], "yes")
         self.assertEqual(len(self.body.gestures), 2)

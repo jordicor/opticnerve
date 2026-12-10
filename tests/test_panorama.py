@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import io
 import json
 import unittest
@@ -281,10 +282,9 @@ class PanoramaStoreTests(unittest.TestCase):
     def test_quick_refresh_keeps_the_full_reference_and_its_frames(self):
         panorama = Panorama(C210, "")
         full = [stop(-0.1), stop(0.2)]
-        with patch("opticnerve.mind.panorama.panorama_picture", return_value=b"picture"):
-            panorama.save_scan(full, [], {}, now=MORNING, coverage="full")
-            original = [panorama.stop_jpeg(s) for s in panorama.stops("lit")]
-            panorama.save_scan([stop(0.5)], [], {}, now=MORNING + timedelta(minutes=45))
+        panorama.save_scan(full, [], {}, now=MORNING, coverage="full")
+        original = [panorama.stop_jpeg(s) for s in panorama.stops("lit")]
+        panorama.save_scan([stop(0.5)], [], {}, now=MORNING + timedelta(minutes=45))
         loaded = Panorama(C210, "")
         self.assertEqual(len(loaded.stops("lit")), 1)
         self.assertEqual(loaded.full_references()["day"], MORNING.isoformat(timespec="minutes"))
@@ -294,11 +294,10 @@ class PanoramaStoreTests(unittest.TestCase):
 
     def test_verified_placement_change_withholds_places_until_a_fresh_scan(self):
         panorama = Panorama(C210, "")
-        with patch("opticnerve.mind.panorama.panorama_picture", return_value=b"picture"):
-            panorama.save_scan([stop(0.2, light="night-vision")], [{"name": "old sofa"}], {}, now=NIGHT, coverage="full")
-            panorama.orientation = {"status": "misaligned"}
-            self.assertEqual(panorama.places(), [])
-            panorama.save_scan([stop(0.2)], [{"name": "new sofa"}], {}, now=MORNING)
+        panorama.save_scan([stop(0.2, light="night-vision")], [{"name": "old sofa"}], {}, now=NIGHT, coverage="full")
+        panorama.orientation = {"status": "misaligned"}
+        self.assertEqual(panorama.places(), [])
+        panorama.save_scan([stop(0.2)], [{"name": "new sofa"}], {}, now=MORNING)
         self.assertEqual(panorama.places(), [{"name": "new sofa"}])
         self.assertIsNone(panorama.references()["night"])
         self.assertIsNone(panorama.full_references()["night"])
@@ -307,6 +306,14 @@ class PanoramaStoreTests(unittest.TestCase):
         self.enterContext(temp_home({"OPTICNERVE_LANGUAGE": "es"}))
         self.config = Config.load()
         self.folder = house_dir("") / PANORAMA_DIR
+        self.enterContext(
+            patch(
+                "opticnerve.mind.panorama.panorama_picture",
+                side_effect=lambda _model, stops, _places: (
+                    b"picture:" + b"|".join(hashlib.sha256(item.tile.jpeg).digest()[:8] for item in stops)
+                ),
+            )
+        )
 
     def sofa_stop(self, light: str = "lit") -> StopResult:
         return stop(0.2, things=[thing("sofa", 0.2, 0.0, *SOFA, half=(8.0, 6.0))], light=light)
@@ -424,7 +431,8 @@ class HouseCommandPanoramaTests(unittest.TestCase):
         from opticnerve.commands.house import cmd_house_clear, cmd_house_show
 
         day = [stop(0.2, things=[thing("sofa", 0.2, 0.0, *SOFA)])]
-        Panorama(C210, "").save_scan(day, places_of(C210, day), {}, now=MORNING)
+        with patch("opticnerve.mind.panorama.panorama_picture", return_value=b"picture"):
+            Panorama(C210, "").save_scan(day, places_of(C210, day), {}, now=MORNING)
         output = io.StringIO()
         with redirect_stdout(output):
             cmd_house_show(self.config, argparse.Namespace(entries=5, json=False))

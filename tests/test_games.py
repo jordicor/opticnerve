@@ -5,7 +5,6 @@ import math
 import os
 import random
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -20,6 +19,8 @@ from opticnerve import cli, memory, paths
 from opticnerve.body import RecordingBody
 from opticnerve.config import Config
 from opticnerve.errors import ConfigError
+from opticnerve.phrases import require_phrase
+from opticnerve.sounds import require_sound
 
 from .helpers import ctrl_c_while_main_waits, temp_home
 
@@ -208,14 +209,26 @@ class FakePtz:
 class SceneBody(RecordingBody):
     """RecordingBody whose camera is the scripted world and whose time is virtual."""
 
-    def __init__(self, config: Config, world: World):
-        super().__init__(config, time_scale=0.0)
+    def __init__(self, config: Config, world: World, on_action: Optional[Callable[[Dict[str, Any]], None]] = None):
+        super().__init__(config, time_scale=0.0, on_action=on_action)
         self.world = world
         self._scene_frames = FakeFrames(world)
         self.ptz = FakePtz(world)
 
     def frames(self) -> FakeFrames:
         return self._scene_frames
+
+    def sound(self, name: str, wait: bool = False) -> Dict[str, Any]:
+        if self.muted:
+            return super().sound(name, wait)
+        require_sound(name)
+        return self._record({"action": "sound", "sound": name, "duration": 0.2})
+
+    def phrase(self, name: str, wait: bool = False) -> Dict[str, Any]:
+        if self.muted:
+            return super().phrase(name, wait)
+        require_phrase(self.config, name)
+        return self._record({"action": "phrase", "phrase": name, "duration": 0.2})
 
     def _hold(self, seconds: float) -> None:
         self._moving.set()
@@ -736,35 +749,24 @@ class RedLightGameTests(unittest.TestCase):
                 game.wind_down(None)
         self.assertEqual(len(world.events_named("replay")), 1)
 
-    def test_replay_is_saved_only_when_asked(self):
+    def test_replay_is_saved_only_when_asked_including_non_ascii_homes(self):
+        # cv2.imwrite cannot open non-ASCII paths on Windows (C:\Users\José\...).
         hooks = {("observe", 1): lambda world: world.movers.add("left"), ("eliminated", 1): remove_player("left")}
-        with temp_home():
+        with temp_home() as home, patch.dict(os.environ, {paths.HOME_ENV: str(home / "José 田中")}):
+            paths.set_home(None)
             result, _, _ = self.play(dict(hooks), rounds=1)
             self.assertIsNone(result.replay)
             self.assertFalse((paths.runtime_dir() / "games").exists() and any((paths.runtime_dir() / "games").iterdir()))
             saved, _, world = self.play(dict(hooks), rounds=1, save_replay=True)
             folder = Path(saved.replay)
             self.assertEqual(folder.parent, paths.runtime_dir() / "games")
+            self.assertIn("José 田中", str(folder))
             manifest = json.loads((folder / "replay.json").read_text(encoding="utf-8"))
             self.assertEqual([(item["round"], item["player"]) for item in manifest], [(1, 1)])
             for kind in ("reference", "caught"):
-                image = cv2.imread(str(folder / manifest[0][kind]))
-                self.assertEqual(image.shape, (HEIGHT, WIDTH, 3))
-        self.assertEqual(world.events_named("replay")[0]["entries"], 1)
-
-    def test_replay_is_saved_under_a_bridge_home_with_non_ascii_characters(self):
-        # cv2.imwrite cannot open such paths on Windows (C:\Users\José\...).
-        hooks = {("observe", 1): lambda world: world.movers.add("left"), ("eliminated", 1): remove_player("left")}
-        with temp_home() as home, patch.dict(os.environ, {paths.HOME_ENV: str(home / "José 田中")}):
-            paths.set_home(None)
-            saved, _, _ = self.play(hooks, rounds=1, save_replay=True)
-            folder = Path(saved.replay)
-            self.assertEqual(folder.parent, paths.runtime_dir() / "games")
-            self.assertIn("José 田中", str(folder))
-            manifest = json.loads((folder / "replay.json").read_text(encoding="utf-8"))
-            for kind in ("reference", "caught"):
                 image = cv2.imdecode(np.fromfile(folder / manifest[0][kind], dtype=np.uint8), cv2.IMREAD_COLOR)
                 self.assertEqual(image.shape, (HEIGHT, WIDTH, 3))
+        self.assertEqual(world.events_named("replay")[0]["entries"], 1)
 
     def test_tilt_turn_looks_down_and_back_up(self):
         with temp_home():
@@ -775,45 +777,46 @@ class RedLightGameTests(unittest.TestCase):
 
     def test_preset_turn_waits_for_the_view_and_ignores_a_plain_wall(self):
         with temp_home():
-            result, body, world = self.play({}, turn=PresetTurn("Wall", "Players"), wall_seed=-1, rounds=2)
+            result, body, world = self.play({}, turn=PresetTurn("Wall", "Players"), wall_seed=-1, rounds=1)
         self.assertIsNone(result.winner, "a still plain wall seen before the head returns is not a covered lens")
-        self.assertEqual(body.ptz.calls, ["Players", "Wall", "Players", "Wall", "Players"])
-        self.assertEqual(len(world.events_named("nobody_moved")), 2)
+        self.assertEqual(body.ptz.calls, ["Players", "Wall", "Players"])
+        self.assertEqual(len(world.events_named("nobody_moved")), 1)
         turn_back = [record for record in world.events_named("settled") if record["phase"] == "turn-back"]
-        self.assertEqual(len(turn_back), 2)
+        self.assertEqual(len(turn_back), 1)
         self.assertTrue(all(record["motion_seen"] for record in turn_back))
 
     def test_preset_turn_waits_for_the_away_view_before_the_green_light(self):
         # The delayed video of the trip to the wall must not be taken for the turn back.
         with temp_home():
-            result, _, world = self.play({}, turn=PresetTurn("Wall", "Players"), wall_seed=-1, trip_frames=3, rounds=2)
+            result, _, world = self.play({}, turn=PresetTurn("Wall", "Players"), wall_seed=-1, trip_frames=3, rounds=1)
         self.assertIsNone(result.winner, "the still plain wall after the away trip is not a covered lens")
-        self.assertEqual(len(world.events_named("nobody_moved")), 2)
+        self.assertEqual(len(world.events_named("nobody_moved")), 1)
         away = [record for record in world.events_named("settled") if record["phase"] == "away"]
-        self.assertEqual([record["motion_seen"] for record in away], [True, True])
+        self.assertEqual([record["motion_seen"] for record in away], [True])
         order = [record["event"] for record in world.events if record["event"] in ("settled", "green_light")]
-        self.assertEqual(order[1:], ["settled", "green_light", "settled"] * 2, "away view settled, then green light")
+        self.assertEqual(order[1:], ["settled", "green_light", "settled"], "away view settled, then green light")
 
     def test_a_stale_plain_wall_after_a_short_pan_is_not_a_covered_lens(self):
         # Stream latency longer than the turn: the head is back while the video still shows the wall.
         with temp_home():
-            result, _, world = self.play({}, wall_seed=-1, latency_frames=5, rounds=2)
+            result, _, world = self.play({}, wall_seed=-1, latency_frames=5, rounds=1)
         self.assertIsNone(result.winner)
         self.assertEqual(world.events_named("lens_covered"), [])
-        self.assertEqual(len(world.events_named("nobody_moved")), 2)
+        self.assertEqual(len(world.events_named("nobody_moved")), 1)
 
     def test_lens_covered_during_the_whole_preset_turn_wins(self):
         def cover(world: World) -> None:
             world.covered = True
 
         with temp_home():
-            result, _, world = self.play({("red_light", 1): cover}, turn=PresetTurn("Wall", "Players"), rounds=2)
+            result, _, world = self.play({("red_light", 1): cover}, turn=PresetTurn("Wall", "Players"), rounds=1)
         self.assertEqual(result.winner, {"round": 1, "reason": "lens-covered"})
         self.assertEqual(world.events_named("lens_covered")[0]["phase"], "turn-back")
 
     def test_parse_turn(self):
         self.assertEqual(parse_turn("pan").seconds, 2.5)
         self.assertEqual(parse_turn("pan", 4.0).seconds, 4.0)
+        self.assertEqual(parse_turn("pan", 6.0).seconds, 6.0)
         self.assertIsInstance(parse_turn("tilt"), TiltTurn)
         preset = parse_turn("preset:Wall/Players")
         self.assertEqual((preset.wall, preset.players, preset.head_blocks), ("Wall", "Players", False))
@@ -822,14 +825,8 @@ class RedLightGameTests(unittest.TestCase):
                 parse_turn(bad)
         with self.assertRaises(ConfigError):
             parse_turn("tilt", 3.0)
-        with self.assertRaises(ConfigError):
-            parse_turn("pan", 20.0)
-
-    def test_a_pan_turn_must_fit_the_settle_timeout(self):
-        # A 9 s turn back cannot end and settle within the 8 s settle timeout: every round
-        # failed with a misleading "the image did not settle".
-        self.assertEqual(parse_turn("pan", 6.0).seconds, 6.0)
-        for seconds in (6.5, 9.0, 15.0, 0.0):
+        # A pan turn longer than 6 s cannot settle within the 8 s settle timeout.
+        for seconds in (6.5, 9.0, 20.0, 0.0):
             with self.subTest(seconds=seconds), self.assertRaisesRegex(ConfigError, r"--turn-seconds must be in \(0, 6\]"):
                 parse_turn("pan", seconds)
 
@@ -995,54 +992,38 @@ class StatuesGameTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is required")
-    def test_music_track_cuts_dance_segments_and_starts_over_near_the_end(self):
-        with tempfile.TemporaryDirectory() as directory:
-            folder = Path(directory)
-            source = folder / "song.wav"
-            subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"]
-                + ["-ac", "1", "-ar", "16000", str(source)],
-                check=True,
-                timeout=30,
-            )
-            with self.assertRaises(ConfigError):
-                MusicTrack(source, folder, longest_dance=10.0)
-            track = MusicTrack(source, folder, longest_dance=4.0)
-            first, start = track.segment(0.0, 3.0)
-            self.assertEqual(start, 0.0)
-            self.assertAlmostEqual(wav_seconds(first), 4.0, places=1)
-            middle, start = track.segment(2.5, 3.0)
-            self.assertEqual(start, 2.5)
-            self.assertAlmostEqual(wav_seconds(middle), 3.5, places=1)
-            _, start = track.segment(5.0, 3.0)
-            self.assertEqual(start, 0.0)
-            work = track.work_dir
-            track.close()
-            self.assertFalse(work.exists())
-
-    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg is required")
-    def test_music_track_reads_a_song_whose_path_contains_a_hash(self):
+    def test_music_track_cuts_dance_segments_wraps_and_handles_hash_paths(self):
         # Only local ffmpeg reads the song; go2rtc plays the segments of the work folder.
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
-            plain = folder / "song.wav"
-            subprocess.run(
-                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=6"]
-                + ["-ac", "1", "-ar", "16000", str(plain)],
-                check=True,
-                timeout=30,
-            )
             source = folder / "party#mix" / "Party Mix #2.wav"
             source.parent.mkdir()
-            shutil.copyfile(plain, source)
+            write_test_wav(source, 6.0)
+            with self.assertRaises(ConfigError):
+                MusicTrack(source, folder, longest_dance=10.0)
             track = MusicTrack(source, folder, longest_dance=4.0)
             try:
-                segment, start = track.segment(1.0, 3.0)
-                self.assertEqual(start, 1.0)
-                self.assertNotIn("#", str(segment))
-                self.assertAlmostEqual(wav_seconds(segment), 4.0, places=1)
+                first, start = track.segment(0.0, 3.0)
+                self.assertEqual(start, 0.0)
+                self.assertNotIn("#", str(first))
+                self.assertAlmostEqual(wav_seconds(first), 4.0, places=1)
+                middle, start = track.segment(2.5, 3.0)
+                self.assertEqual(start, 2.5)
+                self.assertAlmostEqual(wav_seconds(middle), 3.5, places=1)
+                _, start = track.segment(5.0, 3.0)
+                self.assertEqual(start, 0.0)
+                work = track.work_dir
             finally:
                 track.close()
+            self.assertFalse(work.exists())
+
+
+def write_test_wav(path: Path, seconds: float, rate: int = 16000) -> None:
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b"\x00\x04" * int(round(seconds * rate)))
 
 
 def wav_seconds(path: Path) -> float:
@@ -1069,17 +1050,8 @@ class GamesCliTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
-        folder = Path(cls._tmp.name)
-        cls.clip = folder / "room.mkv"
-        cls.song = folder / "song.wav"
-
-        def ffmpeg(*args: str) -> None:
-            subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True, timeout=30)
-
-        still = folder / "room.png"
-        ffmpeg("-f", "lavfi", "-i", "testsrc=size=320x180:rate=1", "-frames:v", "1", str(still))
-        ffmpeg("-loop", "1", "-framerate", "10", "-i", str(still), "-t", "6", "-c:v", "ffv1", str(cls.clip))
-        ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=4", "-ac", "1", "-ar", "16000", str(cls.song))
+        cls.song = Path(cls._tmp.name) / "song.wav"
+        write_test_wav(cls.song, 3.5)
 
     @classmethod
     def tearDownClass(cls):
@@ -1088,8 +1060,6 @@ class GamesCliTests(unittest.TestCase):
     def fast_args(self) -> List[str]:
         return [
             "--dry-run",
-            "--video-source",
-            f"loop-file:{self.clip}",
             "--rounds",
             "1",
             "--min-wait",
@@ -1116,6 +1086,29 @@ class GamesCliTests(unittest.TestCase):
             "5",
         ]
 
+    def run_virtual_cli(self, argv: List[str]) -> Tuple[int, str, str]:
+        clock = VirtualClock()
+        world = World(clock)
+
+        def make_body(config: Config, **kwargs: Any) -> SceneBody:
+            return SceneBody(config, world, on_action=kwargs.get("on_action"))
+
+        class VirtualRedLightGame(RedLightGame):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, clock=clock, sleep=clock.sleep, **kwargs)
+
+        class VirtualStatuesGame(StatuesGame):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, clock=clock, sleep=clock.sleep, **kwargs)
+
+        with (
+            patch("opticnerve.commands.games.build_detector", return_value=FixedDetector()),
+            patch("opticnerve.commands.games.RecordingBody", side_effect=make_body),
+            patch("opticnerve.commands.games.RedLightGame", VirtualRedLightGame),
+            patch("opticnerve.commands.games.StatuesGame", VirtualStatuesGame),
+        ):
+            return run_cli(argv)
+
     def events(self, stdout: str) -> List[Dict[str, Any]]:
         return [json.loads(line) for line in stdout.splitlines() if line.strip()]
 
@@ -1126,8 +1119,8 @@ class GamesCliTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in json.loads(stdout)], ["red-light", "statues"])
 
     def test_red_light_dry_run_plays_a_recorded_clip(self):
-        with temp_home(), patch("opticnerve.commands.games.build_detector", return_value=FixedDetector()):
-            code, stdout, stderr = run_cli(["game", "red-light", *self.fast_args()])
+        with temp_home():
+            code, stdout, stderr = self.run_virtual_cli(["game", "red-light", *self.fast_args()])
             stats = memory.stats()
         self.assertEqual(code, 0, stderr)
         events = self.events(stdout)
@@ -1142,8 +1135,10 @@ class GamesCliTests(unittest.TestCase):
 
     def test_statues_dry_run_with_a_local_song(self):
         args = self.fast_args()
-        with temp_home(), patch("opticnerve.commands.games.build_detector", return_value=FixedDetector()):
-            code, stdout, stderr = run_cli(["game", "statues", *args, "--music", str(self.song), "--video-latency", "0"])
+        with temp_home():
+            code, stdout, stderr = self.run_virtual_cli(
+                ["game", "statues", *args, "--music", str(self.song), "--video-latency", "0"]
+            )
         self.assertEqual(code, 0, stderr)
         events = self.events(stdout)
         music = [record["action"] for record in events if record["event"] == "action" and "music" in record["action"]]
@@ -1153,6 +1148,7 @@ class GamesCliTests(unittest.TestCase):
     def test_bad_flags_fail_before_any_body_opens(self):
         with (
             temp_home(),
+            patch("opticnerve.commands.games.build_detector", return_value=FixedDetector()),
             patch("opticnerve.commands.games.Body") as body_class,
             patch("opticnerve.commands.games.generated_music") as generated,
         ):

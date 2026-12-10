@@ -44,6 +44,7 @@ def world_color(yaw: float, pitch: float) -> np.ndarray:
     return cv2.remap(world(), x.astype(np.float32), y.astype(np.float32), cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)[0, 0]
 
 
+@lru_cache(maxsize=64)
 def view(pose: Pose, width: int = 640, height: int = 360, model: CameraModel = C210) -> np.ndarray:
     """What the camera sees at ``pose``: the world through the lens."""
     import cv2
@@ -53,7 +54,9 @@ def view(pose: Pose, width: int = 640, height: int = 360, model: CameraModel = C
     found = directions(rays @ pose.rotation().T)
     x, y = world_pixels(found[:, 0], found[:, 1])
     maps = x.reshape(height, width).astype(np.float32), y.reshape(height, width).astype(np.float32)
-    return cv2.remap(world(), maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    image = cv2.remap(world(), maps[0], maps[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    image.flags.writeable = False
+    return image
 
 
 def pixel_of(pose: Pose, yaw: float, pitch: float, width: int, height: int, model: CameraModel = C210) -> Tuple[float, float]:

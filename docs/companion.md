@@ -426,6 +426,8 @@ Delete any transferred copy in shared storage after importing. It authorizes acc
 to the companion; never put it in Git, an issue, or a chat. API provider keys stay
 on the server. The app saves the imported pairing in its private internal storage,
 with Android backups disabled. **Forget**, under AI server, removes it after disconnecting.
+The file contains only the server URL and token. A protocol update needs matching APK/server builds,
+not a new pairing file; re-export only when the URL or token changes.
 
 Existing bridge configuration supplies the voice provider credentials. Companion
 conversations use a separate `companion` place and do not inherit the indoor house
@@ -796,9 +798,11 @@ checked by `gemini-4-hydrogen` and GPT-Live by `gpt-6.2-astra`, through their te
 and low reasoning effort (a few lines need little; `gemini-4-neon` judged as well but answered in 23 to 124 s);
 an ElevenLabs agent by `claude-opus-5-5` when its LLM is Claude and `gpt-6.2-astra` otherwise, as an
 agent of the same workspace with the verdict tool as its only bridge tool. A brain without a reviewer (Grok) cannot start
-with custom instructions until one is added there. Each text is checked once: the verdict is kept in the bridge home
-(`runtime/custom-instructions-reviews.json`, a hash of the rules and the text, never the text), and a
-change to the review rules or to a reviewer checks every text again. A check that fails or gives no verdict never
+with custom instructions until one is added there, even if another reviewer accepted the text.
+Each text is checked once per reviewer: the verdict is kept in the bridge home
+(`runtime/custom-instructions-reviews.json`, keyed by a hash of the rules, reviewer and text, never the text).
+Changing the rules checks every text again; changing one reviewer affects only that reviewer's verdicts.
+A check that fails or gives no verdict never
 counts as accepted. The phone shows *Checking*, *Not accepted* with the reason in the language of
 the text, or nothing once accepted; not accepted instructions stop conversations from starting
 until they are changed or cleared.

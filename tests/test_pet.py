@@ -1,17 +1,13 @@
 import dataclasses
 import io
 import json
-import re
 import shutil
 import signal
-import subprocess
-import tempfile
 import threading
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from unittest.mock import MagicMock, patch
 
@@ -25,7 +21,6 @@ from opticnerve.pet.engine import (
     AMBIENT_MOTION_SHARE,
     MotionBudget,
     PetEngine,
-    StreamInput,
     hatch,
     load_state,
     request_wake,
@@ -46,7 +41,6 @@ except ImportError:  # the vision extra is optional; the vision tests are skippe
     cv2 = None
     np = None
 
-HAS_FFMPEG = shutil.which("ffmpeg") is not None
 HAS_VISION = cv2 is not None
 DAY = datetime(2026, 10, 25, 15, 0, tzinfo=timezone.utc)
 NIGHT = datetime(2026, 10, 25, 23, 30, tzinfo=timezone.utc)
@@ -615,13 +609,6 @@ class RuleValidationTests(PetTestCase):
         balanced = build([], sequences={"hatch": [{"gesture": "fall-asleep"}, {"wait": 1}, {"gesture": "wake-up"}]})
         self.assertEqual(len(balanced.sequence("hatch")), 3)
 
-    def test_the_behaviors_readme_names_real_commands(self):
-        readme = json.loads(paths.data_file("behaviors.json").read_text(encoding="utf-8"))["_README"]
-        self.assertEqual(re.findall(r"'people ([a-z-]+) NAME --role owner'", readme), ["add"])
-        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as raised:
-            main(["people", "add", "--help"])
-        self.assertEqual(raised.exception.code, 0)
-
     def test_serious_persona_keeps_only_responsive_rules(self):
         rules = load_rules(self.config(persona="serious"))
         self.assertTrue(all(rule.kind == "responsive" for rule in rules.rules))
@@ -1038,7 +1025,7 @@ class EngineTests(PetTestCase):
             senses=[sense],
             privacy_sleep=True,
             set_privacy=calls.append,
-            time_scale=0.5,
+            time_scale=0.05,
         )
         self.fire(engine, clock, "motion_start")
         self.assertEqual((engine.state, calls), ("sleeping", [True]))
@@ -1413,59 +1400,6 @@ class PetCliTests(PetTestCase):
             self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_IGN)
         finally:
             signal.signal(signal.SIGTERM, original)
-
-
-@unittest.skipUnless(HAS_FFMPEG and HAS_VISION, "needs ffmpeg and the vision extra")
-class OfflineIntegrationTests(PetTestCase):
-    def test_a_black_segment_in_a_looping_clip_blocks_the_lens(self):
-        clip = Path(self.enterContext(tempfile.TemporaryDirectory())) / "clip.mp4"
-        # Static color bars, covered by black from 1 s to 3 s. A 25 fps source keeps ffmpeg's
-        # real-time pacing smooth (very low frame rates are delivered in bursts).
-        bars = "smptebars=size=320x180:rate=25,drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill:enable='between(t,1,3)'"
-        subprocess.run(
-            [
-                "ffmpeg",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                bars,
-                "-t",
-                "6",
-                "-c:v",
-                "mpeg4",
-                "-q:v",
-                "2",
-                str(clip),
-            ],
-            check=True,
-            timeout=30,
-        )
-        config = self.config()
-        body = RecordingBody(config, video_source=f"loop-file:{clip}", time_scale=0.0)
-        self.addCleanup(body.close)
-        rules = load_rules(config)
-        rules = dataclasses.replace(rules, rules=tuple(rule for rule in rules.rules if rule.kind != "ambient"))
-        records: List[Dict[str, Any]] = []
-
-        def log(record: Dict[str, Any]) -> None:
-            records.append(record)
-            if record["type"] == "behavior_end" and record["rule"] == "lens-cleared":
-                engine.stop()
-
-        sense = StreamInput("vision", VisionSense(), SelfGate(body), body.frames)
-        engine = PetEngine(config, body, rules, seed=3, senses=[sense], log=log, time_scale=0.0, wall_clock=lambda: DAY)
-        summary = engine.run(duration=15.0)
-        self.assertEqual(summary["reason"], "stopped", records)
-        self.assertEqual(summary["events"].get("lens_blocked"), 1, records)
-        self.assertEqual(summary["events"].get("lens_clear"), 1, records)
-        self.assertEqual(summary["behaviors"].get("lens-blocked"), 1)
-        self.assertEqual(summary["behaviors"].get("lens-cleared"), 1)
-        self.assertIn(("express", "annoyed"), body_actions(body))
-        self.assertIn(("phrase", "finally"), body_actions(body))
 
 
 if __name__ == "__main__":

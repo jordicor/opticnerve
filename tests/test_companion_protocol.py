@@ -16,8 +16,10 @@ from opticnerve.companion.protocol import (
     stick,
 )
 
+from .helpers import AsyncTestCase
 
-class BluetoothPacingTests(unittest.IsolatedAsyncioTestCase):
+
+class BluetoothPacingTests(AsyncTestCase):
     async def test_concurrent_keepalive_and_reply_do_not_drop_the_wifi_request(self):
         class Camera:
             is_connected = True

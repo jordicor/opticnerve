@@ -54,6 +54,11 @@ REQUIRED_SOUNDS = (
     "wake",
 )
 LONG_SOUNDS = {"yawn", "snore", "arrive"}
+# Representative sample rendered across extreme pitch/speed seeds, covering every synthesis path and bound:
+# shortest duration (ack), knock+noise (shutter), voiced+ADSR noise (sneeze), lowest pure-voiced pitch with
+# tremolo/breath (grumble), steady voiced contour for pitch/speed checks (thinking), and long all-primitives
+# high-pitch overlap with back() (arrive).
+EXTREME_SOUNDS = ("ack", "arrive", "grumble", "shutter", "sneeze", "thinking")
 DEFAULT_SEED = "kawaii:mochi"
 SAMPLE_RATE = 16000
 PEAK_LIMIT = int(32767 * 10 ** (-2 / 20))
@@ -159,11 +164,15 @@ class SoundCatalogTests(unittest.TestCase):
 
 class RenderedSoundTests(unittest.TestCase):
     rendered: Dict[Tuple[str, str], bytes] = {}
+    extreme: List[str] = []
 
     @classmethod
     def setUpClass(cls):
-        cls.seeds = [DEFAULT_SEED] + extreme_seeds()
-        cls.rendered = {(seed, name): sounds.render_sound(name, seed) for seed in cls.seeds for name in sounds.SOUND_NAMES}
+        cls.extreme = extreme_seeds()
+        cls.rendered = {(DEFAULT_SEED, name): sounds.render_sound(name, DEFAULT_SEED) for name in sounds.SOUND_NAMES}
+        for seed in cls.extreme:
+            for name in EXTREME_SOUNDS:
+                cls.rendered[(seed, name)] = sounds.render_sound(name, seed)
 
     def test_every_sound_is_a_valid_camera_friendly_wav(self):
         for (seed, name), data in self.rendered.items():
@@ -185,8 +194,8 @@ class RenderedSoundTests(unittest.TestCase):
             self.assertEqual(sounds.render_sound(name, DEFAULT_SEED), self.rendered[(DEFAULT_SEED, name)])
 
     def test_different_seeds_give_different_sounds(self):
-        other = self.seeds[1]
-        for name in sounds.SOUND_NAMES:
+        other = self.extreme[0]
+        for name in EXTREME_SOUNDS:
             self.assertNotEqual(self.rendered[(DEFAULT_SEED, name)], self.rendered[(other, name)], name)
 
     def test_seed_shifts_pitch_and_speed_within_bounds(self):
@@ -199,13 +208,19 @@ class RenderedSoundTests(unittest.TestCase):
         self.assertGreater(max(speeds) - min(speeds), 0.15)
 
     def test_higher_voice_is_audibly_higher(self):
-        voices = {seed: sounds.voice_from_seed(seed) for seed in self.seeds}
-        high = max(self.seeds, key=lambda seed: voices[seed].semitones)
-        low = min(self.seeds, key=lambda seed: voices[seed].semitones)
+        voices = {seed: sounds.voice_from_seed(seed) for seed in self.extreme}
+        high = max(self.extreme, key=lambda seed: voices[seed].semitones)
+        low = min(self.extreme, key=lambda seed: voices[seed].semitones)
         high_pitch = median_pitch(decode(self.rendered[(high, "thinking")]))
         low_pitch = median_pitch(decode(self.rendered[(low, "thinking")]))
         expected = 2 ** ((voices[high].semitones - voices[low].semitones) / 12)
         self.assertAlmostEqual(high_pitch / low_pitch, expected, delta=0.08 * expected)
+        fast = max(self.extreme, key=lambda seed: voices[seed].speed)
+        slow = min(self.extreme, key=lambda seed: voices[seed].speed)
+        fast_body = len(decode(self.rendered[(fast, "thinking")])) / SAMPLE_RATE - sounds.TAIL_SECONDS
+        slow_body = len(decode(self.rendered[(slow, "thinking")])) / SAMPLE_RATE - sounds.TAIL_SECONDS
+        expected_ratio = voices[fast].speed / voices[slow].speed
+        self.assertAlmostEqual(slow_body / fast_body, expected_ratio, delta=0.02 * expected_ratio)
 
     @unittest.skipIf(numpy is None, "numpy is not installed")
     def test_energy_stays_in_the_camera_speaker_band(self):
@@ -350,13 +365,18 @@ class SoundCliTests(unittest.TestCase):
             self.assertTrue(any((home / "sounds").rglob("chirp.wav")))
 
     def test_sound_build_and_list_cover_every_sound(self):
-        with temp_home():
+        subset = {name: sounds._SOUNDS[name] for name in ("chirp", "ack")}
+        with (
+            temp_home(),
+            patch("opticnerve.sounds.SOUND_NAMES", tuple(subset)),
+            patch("opticnerve.sounds._SOUNDS", subset),
+        ):
             code, output = self.run_cli("sound-build")
             self.assertEqual(code, 0)
-            self.assertEqual(output.count(".wav"), len(sounds.SOUND_NAMES))
+            self.assertEqual(output.count(".wav"), 2)
             code, output = self.run_cli("sound-list")
             self.assertEqual(code, 0)
-            for name in sounds.SOUND_NAMES:
+            for name in subset:
                 self.assertIn(f'"name": "{name}"', output)
 
 

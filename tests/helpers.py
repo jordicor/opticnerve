@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 import threading
 import time
+import unittest
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,13 @@ ISOLATED_PREFIXES = (
     "XAI_",
 )
 WAIT_SLICE_SECONDS = 0.01
+
+
+class AsyncTestCase(unittest.IsolatedAsyncioTestCase):
+    """IsolatedAsyncioTestCase without debug-mode stack extraction on every callback."""
+
+    def _setupAsyncioRunner(self) -> None:
+        self._asyncioRunner = asyncio.Runner(debug=False)
 
 
 class FakeKeyring:

@@ -18,7 +18,7 @@ from opticnerve.realtime.openai_live import OpenAILive
 from opticnerve.realtime.session import RealtimeSession
 from opticnerve.realtime.tools import LOOK_TOOLS, ToolRunner
 
-from .helpers import phone_audio_state, temp_home
+from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_companion import JPEG, Camera
 from .test_realtime import KEYS, FakeMic, FakeOut, FakeProvider, end_after
 
@@ -174,10 +174,16 @@ class ViewTests(unittest.TestCase):
         self.assertIsNone(self.tools._view)
 
 
-class SourceDeliveryTests(unittest.IsolatedAsyncioTestCase):
+class SourceDeliveryTests(AsyncTestCase):
     async def test_default_changes_only_when_the_session_accepts_the_image(self):
         for revoke in ("before", "after", "never"):
-            with self.subTest(revoke=revoke), temp_home(), patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0):
+            with (
+                self.subTest(revoke=revoke),
+                temp_home(),
+                patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0),
+                patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01),
+                patch("opticnerve.realtime.session.TICK_SECONDS", 0.01),
+            ):
                 config = Config.load()
                 vision = VisionState("on-demand")
                 tools = CompanionTools(PhoneCamera(), "Mochi")

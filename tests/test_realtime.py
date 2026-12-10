@@ -49,7 +49,7 @@ from opticnerve.realtime.gemini import GeminiLive, gemini_setup_message, history
 from opticnerve.realtime.openai_compat import OpenAICompatRealtime, session_update_message
 from opticnerve.realtime.openai_live import BACKEND_PREAMBLE, OpenAILive, SpeechGate, live_session_config
 from opticnerve.realtime.session import EnergyVad, HalfDuplex, RealtimeSession, VoiceGate
-from opticnerve.realtime.tools import ToolRunner, build_instructions, build_tools
+from opticnerve.realtime.tools import VISION_GUIDANCE, ToolRunner, build_instructions, build_tools
 
 try:
     # onvif.client calls logging.basicConfig(level=INFO) at import time; keep the test run's logging as it is.
@@ -484,14 +484,12 @@ class BudgetTests(unittest.TestCase):
         )
         with temp_home():
             processes = [
-                subprocess.Popen(
-                    [sys.executable, "-c", child, "100"], cwd=REPO_ROOT, env=dict(os.environ), stderr=subprocess.PIPE
-                )
+                subprocess.Popen([sys.executable, "-c", child, "20"], cwd=REPO_ROOT, env=dict(os.environ), stderr=subprocess.PIPE)
                 for _ in range(2)
             ]
             errors = [process.communicate(timeout=60)[1].decode("utf-8", "replace") for process in processes]
             self.assertEqual([process.returncode for process in processes], [0, 0], errors)
-            self.assertAlmostEqual(usage.minutes_used("2026-10-25"), 2.0, places=4)
+            self.assertAlmostEqual(usage.minutes_used("2026-10-25"), 0.4, places=4)
 
     def test_a_held_lock_fails_fast_with_the_lock_file(self):
         with temp_home():
@@ -640,7 +638,7 @@ class ToolTests(unittest.TestCase):
 
         class SlowHead(RecordingBody):
             def look_at(self, pan: float, tilt: float, speed: float = 0.5) -> Dict[str, Any]:
-                time.sleep(0.35)
+                time.sleep(0.12)
                 return super().look_at(pan, tilt, speed)
 
         with temp_home(), patch.object(tools, "FILLER_AFTER_SECONDS", 0.05), patch.object(tools, "FILLER_EVERY_SECONDS", 0.1):
@@ -1087,6 +1085,8 @@ class SessionTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(session_module, "END_GRACE_SECONDS", 0.0))
+        self.enterContext(patch.object(session_module, "PUMP_POLL_SECONDS", 0.01))
+        self.enterContext(patch.object(session_module, "TICK_SECONDS", 0.01))
         # Failures in a row are answered at once here (their growing delay has its own test).
         self.enterContext(patch.object(session_module, "RETRY_FIRST_SECONDS", 0.0))
         self.home = self.enterContext(temp_home())
@@ -2727,8 +2727,7 @@ class SessionTests(unittest.TestCase):
                 self.run_session(self.make(provider, FakeMic([]), FakeOut(), vision=VisionState(mode), picture=lambda: b"view"))
                 instructions, tools = provider.connected[0]
                 self.assertIn(f"vision={mode}", instructions)
-                self.assertIn("in endless ways", instructions)
-                self.assertIn("privacy or modesty", instructions)
+                self.assertIn(VISION_GUIDANCE, instructions)
                 self.assertIn("vision_settings", tools)
                 self.assertIn("look", tools)
 
@@ -2824,7 +2823,7 @@ class SessionTests(unittest.TestCase):
     def test_idle_timeout_ends_with_a_farewell_sound(self):
         provider = FakeProvider()
         out = FakeOut()
-        summary = self.run_session(self.make(provider, FakeMic([], end=False), out, idle_timeout=0.3))
+        summary = self.run_session(self.make(provider, FakeMic([], end=False), out, idle_timeout=0.08))
         self.assertEqual(summary["reason"], "idle_timeout")
         self.assertEqual(len(out.mixed), 1)
         self.assertEqual(out.flushes, 1)

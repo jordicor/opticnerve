@@ -5,45 +5,46 @@
 app and a recording companion profile. [MyCamIsAlive](https://github.com/jordicor/mycamisalive)
 focuses on the home: conversation, guardian behavior, games and personality.
 
-Both products are small Python packages that require **Opticnerve 0.3.0 exactly**.
-They do not contain copies of the engine. `jibwing start` runs the engine's
-`companion` command; `mycamisalive start` runs `live`. All existing engine commands stay
-available through either product name, subject to the connected camera's capabilities.
-The products provide role instructions and default personas; your saved name/persona
-still takes precedence. This is a difference in focus, not paid feature tiers.
+Both products are small Python packages pinned to an exact Opticnerve release.
+They do not contain copies of the engine. `jibwing start` runs `companion`;
+`mycamisalive start` runs `live`. Other engine commands remain available through
+either product name, subject to the connected camera's capabilities.
 
-## Who owns what
+## Responsibilities
 
-Everything that runs in the Python process is Opticnerve's: cameras, voice, vision,
-memory, the companion server and its AI tools, the home pet. Opticnerve never names a
-product. A product brings what is its own through its profile (`profile.json`): its
-name, persona and AI instructions and, for an app, the AI's guide to that app and the
-languages of its screens. An optional `elevenlabs_voice_ids` map supplies default voice IDs by
-ElevenLabs language code, such as `en`; user language-specific or shared voice settings take
-precedence. A product package imports only `opticnerve.products`; one that
-runs in a container asks the engine to start what the container needs
-(`opticnerve.container`). A new capability a product needs is built in Opticnerve.
+Devices, voice, perception, memory, the companion server and its tools, and home
+behavior belong to Opticnerve. The engine does not import product packages.
+Product-specific names, personas, instructions, app languages and help articles
+come from each product's `profile.json`; comments and regression tests may name products.
+
+A product package imports `opticnerve.products`. The engine also owns container
+startup (`opticnerve.container`). Profiles may supply language-specific
+`elevenlabs_voice_ids` and a home panel theme; saved user settings take precedence.
+See [customization](customizing.md) for the engine's content and configuration.
 
 ## Version agreement
 
-Each launch checks the product profile's engine version before opening devices or
-providers. The wire contract's version is defined by Opticnerve's
-`companion/web/contract.json`. Jibwing receives the same file as `protocol.json`
-when its release source is prepared. Gradle embeds that version in the APK; the
-browser embeds the server's matching version in its served script. Clients and
-server reject incompatible versions clearly, without downgrade or legacy shims.
-The Android gateway authenticates and checks the server before opening the camera.
+The engine version is `opticnerve.__version__`. Each product's package dependency
+and profile must name that exact version; launch checks it before opening devices or providers.
+Product profile and package versions agree, as does the Android app's `versionName`.
 
-Install matching releases of the APK and Python product package. An old pairing file
-must be exported again with the matching server. Product and engine patch versions
-need not share a number forever; the exact dependency pin and wire version specify
-compatibility explicitly.
+The wire contract is `opticnerve/companion/web/contract.json`. Jibwing receives it as
+`protocol.json` in its release source, and Gradle embeds it in the APK. The browser
+uses the matching version in the served script. Clients and server reject incompatible
+protocols before opening the camera, without downgrade or legacy shims.
+
+A pairing file contains the server URL and token. It remains usable across protocol
+updates while those credentials are valid; update the APK and server together, without
+re-exporting unchanged credentials. Product and engine version numbers need not match:
+the dependency pin and wire contract express their respective compatibility requirements.
 
 ## Data and providers
 
 The default data home is Opticnerve's shared home. Use `--home PATH` or
 `OPTICNERVE_HOME` for a separate installation. Camera/place boundaries and consent
-rules remain in the shared engine; recording conversations have their own place.
+remain in the engine; recording conversations have their own place.
+
 No product account or hosted SaaS is required. You provide the server and provider
 accounts. Selected cloud providers receive the audio, requested images and prompts
-needed to perform their work; local-first does not mean entirely offline.
+needed for their work. MIT covers this project's code; third-party models and
+services retain their own terms.

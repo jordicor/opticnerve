@@ -108,7 +108,11 @@ class CommandsTakeTheBodyLockTests(unittest.TestCase):
 
     @unittest.skipUnless(HAS_VISION, "OpenCV and numpy are required (uv sync --extra vision)")
     def test_a_live_game_fails_fast_while_the_pet_runs(self):
-        with temp_home(CAMERA_ENV), patch("opticnerve.commands.games.Body") as body_class:
+        with (
+            temp_home(CAMERA_ENV),
+            patch("opticnerve.commands.games.build_detector"),
+            patch("opticnerve.commands.games.Body") as body_class,
+        ):
             with body_lock(""):
                 code, _, stderr = run_cli(["game", "red-light"])
             self.assertEqual(code, 1, stderr)

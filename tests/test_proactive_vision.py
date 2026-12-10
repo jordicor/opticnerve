@@ -2,7 +2,6 @@ import asyncio
 import dataclasses
 import threading
 import time
-import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
 from opticnerve.body import RecordingBody
@@ -15,17 +14,18 @@ from opticnerve.realtime import RealtimeEvent, VisionState
 from opticnerve.realtime.gemini import GeminiLive
 from opticnerve.realtime.session import RealtimeSession
 
-from .helpers import phone_audio_state, temp_home
+from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_companion import JPEG
 from .test_companion_settings import SettingsCamera
 from .test_companion_views import FRONT, PhoneCamera
 from .test_realtime import KEYS, FakeMic, FakeOut, FakeProvider
 
 
-class CoachingTests(unittest.IsolatedAsyncioTestCase):
+class CoachingTests(AsyncTestCase):
     async def asyncSetUp(self):
         self.enterContext(temp_home(KEYS))
         self.enterContext(patch("opticnerve.realtime.session.OBSERVATION_SECONDS", 0.02))
+        self.enterContext(patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01))
         self.enterContext(patch("opticnerve.realtime.session.TICK_SECONDS", 0.01))
         self.config = Config.load()
         self.camera = PhoneCamera()
@@ -163,18 +163,28 @@ class CoachingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.camera.actions, [])
 
 
-class GeminiVideoTests(unittest.IsolatedAsyncioTestCase):
+class GeminiVideoTests(AsyncTestCase):
     async def test_concurrent_glances_obey_one_frame_per_second(self):
         with temp_home(KEYS):
             provider = GeminiLive(Config.load())
+        clock = [100.0]
+        orig_sleep = asyncio.sleep
         frames = []
+
+        async def fake_sleep(seconds):
+            clock[0] += seconds
+            await orig_sleep(0)
 
         async def send(message):
             if "video" in message.get("realtimeInput", {}):
-                frames.append(time.monotonic())
+                frames.append(clock[0])
 
         provider._send_json = AsyncMock(side_effect=send)
-        await asyncio.gather(provider.send_image(JPEG), provider.send_image(JPEG, context="Phone front"))
+        with (
+            patch("opticnerve.realtime.gemini.time.monotonic", side_effect=lambda: clock[0]),
+            patch("opticnerve.realtime.gemini.asyncio.sleep", side_effect=fake_sleep),
+        ):
+            await asyncio.gather(provider.send_image(JPEG), provider.send_image(JPEG, context="Phone front"))
         self.assertEqual(len(frames), 2)
         self.assertGreaterEqual(frames[1] - frames[0], 0.99)
 
@@ -195,10 +205,11 @@ class GeminiVideoTests(unittest.IsolatedAsyncioTestCase):
                 )
 
 
-class CameraObservationTests(unittest.IsolatedAsyncioTestCase):
+class CameraObservationTests(AsyncTestCase):
     async def asyncSetUp(self):
         self.enterContext(temp_home(KEYS))
         self.enterContext(patch("opticnerve.realtime.session.OBSERVATION_SECONDS", 0.02))
+        self.enterContext(patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01))
         self.enterContext(patch("opticnerve.realtime.session.TICK_SECONDS", 0.01))
         self.config = dataclasses.replace(Config.load(), camera_profile="living-room", room="Living room")
         self.picture = Mock(return_value=JPEG)

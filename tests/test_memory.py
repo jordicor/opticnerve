@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from opticnerve import memory
+from opticnerve import memory, store
 from opticnerve.brains import ollama as brain
 from opticnerve.cli import main
 from opticnerve.errors import ConfigError
@@ -134,11 +134,11 @@ class StoreTests(unittest.TestCase):
         child = (
             "import sys\n"
             "from datetime import datetime, timezone\n"
-            "from opticnerve import memory\n"
+            "from opticnerve import memory, store\n"
             "from opticnerve.talk import TalkMemory\n"
             "name = sys.argv[1]\n"
             "talk = TalkMemory(lambda: datetime.now(timezone.utc), 'home', name)\n"
-            "for index in range(25):\n"
+            "for index in range(8):\n"
             "    talk.add(f'{name}-{index}', [('2026-11-21T10:00+00:00', 'user', f'{name} line {index}')])\n"
             "    memory.add_fact('place', 'home', f'{name} fact {index}', explicit=True, source=(None, 'guest'), camera=name)\n"
             "    memory.count('conversation')\n"
@@ -150,10 +150,10 @@ class StoreTests(unittest.TestCase):
         errors = [process.communicate(timeout=120)[1].decode("utf-8", "replace") for process in processes]
         self.assertEqual([process.returncode for process in processes], [0, 0], errors)
         facts, total = memory.active_facts(PLACE, "home")
-        self.assertEqual((total, len({fact.number for fact in facts})), (50, 50))
+        self.assertEqual((total, len({fact.number for fact in facts})), (16, 16))
         turns = TalkMemory(here_now, "home").snapshot(100)["turns"]
-        self.assertEqual(len({turn["seq"] for turn in turns}), 50)
-        self.assertEqual(memory.stats()["conversations"], 50)
+        self.assertEqual(len({turn["seq"] for turn in turns}), 16)
+        self.assertEqual(memory.stats()["conversations"], 16)
 
 
 class AudienceTests(unittest.TestCase):
@@ -193,10 +193,10 @@ class AudienceTests(unittest.TestCase):
         self.assertIn("fontanero", self.block(), "nobody told apart: the place, never a person")
 
     def test_the_block_is_bounded_and_says_what_it_left_out(self):
-        for index in range(80):
+        for index in range(12):
             keep(PLACE, f"House fact number {index} " + "x" * 120)
-        text = memory.memory_block(Audience("home", "", (self.jordi,)), budget=3000)
-        self.assertLessEqual(len(text), 3000)
+        text = memory.memory_block(Audience("home", "", (self.jordi,)), budget=900)
+        self.assertLessEqual(len(text), 900)
         self.assertIn("more facts not shown: recall searches them", text)
         self.assertIn("té verde", text, "every section gets its share")
         found = memory.recall(Audience("home", "", (self.jordi,)), "number 7")
@@ -435,7 +435,8 @@ class WhatStaysWithWhomTests(unittest.TestCase):
         try:
             reader.execute("BEGIN")
             reader.execute("SELECT COUNT(*) FROM facts").fetchone()
-            self.assertFalse(memory.forget_fact("jordi", "home", fact.number)["wiped"])
+            with patch.object(store, "BUSY_SECONDS", 0.05):
+                self.assertFalse(memory.forget_fact("jordi", "home", fact.number)["wiped"])
         finally:
             reader.close()
         self.assertTrue(memory.forget_fact("jordi", "home", keep("jordi", "Otra.", source=("jordi", "owner")).number)["wiped"])
@@ -515,21 +516,26 @@ class SleepTests(unittest.TestCase):
         config = SimpleNamespace(place="home", quiet_hours=(23 * 60, 8 * 60), now=lambda: clock["now"])
         # Two cameras of one place: only one sleeps each night.
         sleepers = [MemorySleeper(config, brain, "Spanish", [].append) for _ in range(2)]
-        for day in range(1, 8):
-            keep("jordi", f"Kept on purpose on day {day}.", source=("jordi", "owner"))
-            for index in range(40):
-                self.learn("jordi", f"Day {day} likes thing {index % 12} #{index}", day)
-            for index in range(5):
-                self.learn("jordi", f"Passing note {day}-{index}", day)
-            before = kept_facts("jordi")
-            clock["now"] = datetime(2026, 11, day + 1, 2, 0, tzinfo=timezone.utc)
-            for sleeper in sleepers:
-                sleeper.check()
-            self.assertEqual(kept_facts("jordi"), before, "what someone asked to keep is untouched, text and all")
-        self.assertEqual(sum(sleeper.nights for sleeper in sleepers), 7, "one sleep a night for the place")
-        self.assertEqual(len(brain.calls), 7, "one call a night for the person, never per turn")
-        active, total = memory.active_facts("jordi", "home")
-        self.assertLessEqual(total - 7, memory.ACTIVE_LEARNED, "the learned facts kept active are bounded")
+        with patch.object(memory, "ACTIVE_LEARNED", 6):
+            for day in range(1, 8):
+                keep("jordi", f"Kept on purpose on day {day}.", source=("jordi", "owner"))
+                learned_ids = [
+                    keep("jordi", f"Day {day} likes thing {index % 3} #{index}", explicit=False, source=("jordi", "owner")).number
+                    for index in range(3)
+                ]
+                learned_ids.append(keep("jordi", f"Passing note {day}-0", explicit=False, source=("jordi", "owner")).number)
+                with connect(memory.store_path("jordi", "home")) as db, store.write(db):
+                    stamp = f"2026-11-{day:02d}T10:00:00+00:00"
+                    db.executemany("UPDATE facts SET said_at = ? WHERE id = ?", [(stamp, fid) for fid in learned_ids])
+                before = kept_facts("jordi")
+                clock["now"] = datetime(2026, 11, day + 1, 2, 0, tzinfo=timezone.utc)
+                for sleeper in sleepers:
+                    sleeper.check()
+                self.assertEqual(kept_facts("jordi"), before, "what someone asked to keep is untouched, text and all")
+            self.assertEqual(sum(sleeper.nights for sleeper in sleepers), 7, "one sleep a night for the place")
+            self.assertEqual(len(brain.calls), 7, "one call a night for the person, never per turn")
+            active, total = memory.active_facts("jordi", "home")
+            self.assertLessEqual(total - 7, memory.ACTIVE_LEARNED, "the learned facts kept active are bounded")
         self.assertGreater(memory.archived_count("jordi", "home"), 0)
         block = memory.memory_block(Audience("home", "", (self.jordi,)))
         self.assertLessEqual(len(block), memory.BLOCK_CHARS)
@@ -613,27 +619,29 @@ class SleepTests(unittest.TestCase):
         self.assertIsNone(merged, "a source nobody can tell is never merged")
 
     def test_a_fact_said_again_is_the_same_fact_even_from_the_archive(self):
-        fact = self.learn("jordi", "Le gustan los gatos.", 1)
-        for index in range(memory.ACTIVE_LEARNED):
-            self.learn("jordi", f"Otra cosa número {index}.", 2)
-        self.assertEqual(memory.sleep("home", None, "Spanish")["jordi"]["capped"], 1, "no brain: only the cap")
-        self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "archived")
-        self.assertNotIn("gatos", memory.memory_block(Audience("home", "", (self.jordi,)), budget=100000))
-        again = keep("jordi", "le gustan los gatos", explicit=False, source=("jordi", "owner"))
-        self.assertEqual((again.id, again.status), (fact.id, "active"), "learned again: the archived one lives again")
-        kept = memory.remember(Audience("home", "", (self.jordi,)), "Le gustan los gatos.", "person")
-        self.assertEqual((kept.id, kept.explicit), (fact.id, True), "asked to keep: kept on purpose from now on")
+        with patch.object(memory, "ACTIVE_LEARNED", 6):
+            fact = self.learn("jordi", "Le gustan los gatos.", 1)
+            for index in range(memory.ACTIVE_LEARNED):
+                self.learn("jordi", f"Otra cosa número {index}.", 2)
+            self.assertEqual(memory.sleep("home", None, "Spanish")["jordi"]["capped"], 1, "no brain: only the cap")
+            self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "archived")
+            self.assertNotIn("gatos", memory.memory_block(Audience("home", "", (self.jordi,)), budget=100000))
+            again = keep("jordi", "le gustan los gatos", explicit=False, source=("jordi", "owner"))
+            self.assertEqual((again.id, again.status), (fact.id, "active"), "learned again: the archived one lives again")
+            kept = memory.remember(Audience("home", "", (self.jordi,)), "Le gustan los gatos.", "person")
+            self.assertEqual((kept.id, kept.explicit), (fact.id, True), "asked to keep: kept on purpose from now on")
 
     def test_the_archive_is_still_found_and_what_is_found_lives_again(self):
-        fact = self.learn("jordi", "Le gustan los gatos.", 1)
-        for index in range(memory.ACTIVE_LEARNED):
-            self.learn("jordi", f"Otra cosa número {index}.", 2)
-        memory.sleep("home", None, "Spanish")
-        found = memory.recall(Audience("home", "", (self.jordi,)), "gato")
-        self.assertEqual([(item.id, item.status) for item in found], [(fact.id, "active")])
-        self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "active")
-        self.assertEqual(memory.sleep("home", None, "Spanish")["jordi"]["capped"], 1, "used again: another one goes")
-        self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "active")
+        with patch.object(memory, "ACTIVE_LEARNED", 6):
+            fact = self.learn("jordi", "Le gustan los gatos.", 1)
+            for index in range(memory.ACTIVE_LEARNED):
+                self.learn("jordi", f"Otra cosa número {index}.", 2)
+            memory.sleep("home", None, "Spanish")
+            found = memory.recall(Audience("home", "", (self.jordi,)), "gato")
+            self.assertEqual([(item.id, item.status) for item in found], [(fact.id, "active")])
+            self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "active")
+            self.assertEqual(memory.sleep("home", None, "Spanish")["jordi"]["capped"], 1, "used again: another one goes")
+            self.assertEqual(memory.get_fact("jordi", "home", fact.number).status, "active")
 
     def test_a_failed_night_or_one_without_a_brain_leaves_the_new_facts_for_the_next(self):
         self.learn("jordi", "Le gusta el té.", 1)

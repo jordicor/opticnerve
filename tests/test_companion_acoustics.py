@@ -16,7 +16,7 @@ from opticnerve.errors import ConfigError
 from opticnerve.realtime.elevenlabs import client_tool
 from opticnerve.realtime.session import RealtimeSession
 
-from .helpers import temp_home
+from .helpers import AsyncTestCase, temp_home
 from .test_companion import Camera
 from .test_realtime import FakeMic, FakeOut, FakeProvider
 
@@ -38,6 +38,9 @@ INPUT = {
 def tone(amplitude=0.1, frequency=1000, seconds=1):
     samples = amplitude * np.sin(2 * np.pi * frequency * np.arange(int(RATE * seconds)) / RATE)
     return np.clip(np.rint(samples * 32768), -32768, 32767).astype("<i2").tobytes()
+
+
+CHUNK_01 = tone(seconds=0.1)
 
 
 class MeasurementsTests(unittest.TestCase):
@@ -79,9 +82,10 @@ class MeasurementsTests(unittest.TestCase):
 class ChecksTests(unittest.TestCase):
     def make(self, status=None):
         mic = Mock(sample_rate=RATE)
-        mic.subscribe.return_value.get.side_effect = lambda timeout: (time.monotonic(), tone(seconds=0.1), 0.07)
+        mic.subscribe.return_value.get.side_effect = lambda timeout: (time.monotonic(), CHUNK_01, 0.07)
         out = FakeOut()
         check = AudioCheck(mic, out, status or Mock(return_value={"input": dict(INPUT)}), Mock())
+        check._closed.wait = lambda timeout=None: check._closed.is_set()
         return check, mic, out
 
     def test_ambient_and_speech_keep_only_metrics_and_do_not_claim_snr(self):
@@ -120,7 +124,7 @@ class ChecksTests(unittest.TestCase):
             nonlocal chunks
             chunks += 1
             out.speaking_flag = chunks == 300  # Playback starts in the very last 100 ms packet.
-            return time.monotonic(), tone(seconds=0.1), 0.07
+            return time.monotonic(), CHUNK_01, 0.07
 
         mic.subscribe.return_value.get.side_effect = contaminated
         with self.assertRaisesRegex(ConfigError, "contaminated"):
@@ -157,6 +161,7 @@ class ChecksTests(unittest.TestCase):
             return {"input": dict(INPUT)}
 
         check = AudioCheck(mic, FakeOut(), barrier, Mock())
+        check._closed.wait = lambda timeout=None: check._closed.is_set()
         result = check.run({"microphone": "conversation", "phase": "ambient"})
         self.assertEqual(result["metrics"]["duration_seconds"], 30)
         self.assertGreater(mic.level(), 0)
@@ -256,7 +261,7 @@ class ChecksTests(unittest.TestCase):
 
         def canceled(timeout):
             check.close()
-            return time.monotonic(), tone(seconds=0.1), 0.07
+            return time.monotonic(), CHUNK_01, 0.07
 
         mic.subscribe.return_value.get.side_effect = canceled
         with self.assertRaisesRegex(ConfigError, "canceled"):
@@ -286,7 +291,7 @@ class ChecksTests(unittest.TestCase):
         self.assertFalse(check.discards(ordinary_audio))
 
 
-class PrivacyTests(unittest.IsolatedAsyncioTestCase):
+class PrivacyTests(AsyncTestCase):
     async def test_check_audio_and_its_queued_tail_are_not_sent_to_the_voice_model(self):
         with temp_home():
             config = Config.load()

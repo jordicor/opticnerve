@@ -1,12 +1,12 @@
 """A product's guide for its own AI: how the app works and what the AI can do, found by a few English words.
 
-Articles are Markdown files with a small header (id, title, keywords, related, last_reviewed) and a
-``## Short answer`` section. They are written in English; the AI answers in the conversation's language.
+Articles are Markdown files with a small header (id, title, keywords, related) and a ``## Short answer``
+section. Optional last_reviewed metadata is checked by the product's documentation tests, not at runtime.
+Articles are written in English; the AI answers in the conversation's language.
 """
 
 from __future__ import annotations
 
-import datetime
 import math
 import re
 from collections import Counter
@@ -17,7 +17,7 @@ from ..errors import ConfigError
 from ..realtime import ToolSpec
 from ..tool_args import string_arg
 
-FIELDS = ("id", "title", "keywords", "related", "last_reviewed")
+FIELDS = ("id", "title", "keywords", "related")
 OVERVIEW = "overview"
 SHORT_ANSWER = "## Short answer"
 # The best two articles come whole, a third as its short answer: enough to answer, short enough to say.
@@ -85,7 +85,6 @@ class HelpArticle:
     title: str
     keywords: tuple[str, ...]
     related: tuple[str, ...]
-    reviewed: datetime.date
     body: str
     short_answer: str
 
@@ -103,14 +102,10 @@ class HelpArticle:
             if not separator or key.strip() in header:
                 raise ConfigError(f"Help article {path}: header lines are unique 'key: value' pairs; got {line!r}")
             header[key.strip()] = value.strip()
-        if tuple(sorted(header)) != tuple(sorted(FIELDS)) or not all(header.values()):
-            raise ConfigError(f"Help article {path} needs exactly these non-empty header fields: {', '.join(FIELDS)}")
+        if header.keys() - {"last_reviewed"} != set(FIELDS) or not all(header.get(field) for field in FIELDS):
+            raise ConfigError(f"Help article {path} needs these non-empty fields: {', '.join(FIELDS)}; last_reviewed is optional")
         if header["id"] != path.stem or not ARTICLE_ID.fullmatch(header["id"]):
             raise ConfigError(f"Help article {path}: id must be the file name, lowercase with underscores")
-        try:
-            reviewed = datetime.date.fromisoformat(header["last_reviewed"])
-        except ValueError as error:
-            raise ConfigError(f"Help article {path}: last_reviewed must be a YYYY-MM-DD date") from error
         body = "\n".join(lines[end + 1 :]).strip()
         sections = re.split(r"^(?=## )", body, flags=re.MULTILINE)
         short = [section for section in sections if section.startswith(SHORT_ANSWER + "\n")]
@@ -121,7 +116,7 @@ class HelpArticle:
         related = tuple(word.strip() for word in header["related"].split(","))
         if not short_answer or not all(keywords) or not all(related):
             raise ConfigError(f"Help article {path}: empty short answer, keyword or related id")
-        return cls(header["id"], header["title"], keywords, related, reviewed, body, short_answer)
+        return cls(header["id"], header["title"], keywords, related, body, short_answer)
 
 
 class HelpLibrary:

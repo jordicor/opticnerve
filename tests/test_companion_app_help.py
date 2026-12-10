@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from opticnerve import __version__, cli
 from opticnerve.body import RecordingBody
-from opticnerve.companion.app_help import NOTHING_FOUND, HelpArticle, HelpLibrary
+from opticnerve.companion.app_help import GROUNDING, NOTHING_FOUND, HelpArticle, HelpLibrary, guidance
 from opticnerve.companion.remote import RemoteCamera
 from opticnerve.companion.server import CompanionServer
 from opticnerve.companion.tools import CAMERA_TOOL_NAMES, CompanionTools
@@ -69,7 +69,7 @@ class LibraryTests(unittest.TestCase):
         self.assertIn("## Short answer", result["articles"][1]["text"])
         self.assertEqual(result["articles"][2], {"id": "gamma", "title": "Gamma things", "short_answer": "Gamma in short."})
         self.assertIn("language of this conversation", result["guidance"])
-        self.assertIn("could not find it documented", result["guidance"])
+        self.assertIn(GROUNDING, result["guidance"])
         self.assertEqual(result["see_also"], [])  # alpha's related articles are already in the answer.
         # A keyword phrase in the question counts as a whole.
         self.assertEqual(library.search("could you zoom in")[0].id, "alpha")
@@ -120,13 +120,19 @@ class LibraryTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ConfigError):
                 library.lookup(args)
 
+    def test_editorial_review_dates_do_not_block_runtime_help(self):
+        for date in (None, "", "yesterday"):
+            with self.subTest(date=date):
+                path = self.folder / "alpha.md"
+                path.write_text(article_text("alpha", related="beta", header={"last_reviewed": date}), encoding="utf-8")
+                self.assertEqual(HelpArticle.parse(path).short_answer, "Alpha in short.")
+
     def test_a_broken_article_stops_the_library_from_loading(self):
         cases = {
-            "missing field": article_text("delta", related="alpha", header={"last_reviewed": None}),
+            "missing field": article_text("delta", related="alpha", header={"title": None}),
             "unknown field": article_text("delta", related="alpha", header={"author": "someone"}),
             "id is not the file name": article_text("delta", related="alpha", header={"id": "epsilon"}),
             "empty keywords": article_text("delta", related="alpha", keywords=""),
-            "bad date": article_text("delta", related="alpha", header={"last_reviewed": "yesterday"}),
             "unknown related": article_text("delta", related="alpha, omega"),
             "related to itself": article_text("delta", related="delta"),
             "no short answer": article_text("delta", related="alpha").replace("## Short answer", "## Summary"),
@@ -219,7 +225,10 @@ class CompanionWiringTests(unittest.TestCase):
             server = CompanionServer(config, "t" * 40, None, brains=[BRAIN])
             self.assertEqual(sorted(server.guide.articles), ["alpha", "beta", "gamma", "overview"])
             # The app's languages come from the product, never from the engine.
-            self.assertIn("(English or Spanish, else English)", server.guide.lookup({"article": "alpha"})["guidance"])
+            product_guidance = server.guide.lookup({"article": "alpha"})["guidance"]
+            self.assertEqual(product_guidance, guidance(("English", "Spanish")))
+            self.assertIn("Spanish", product_guidance)
+            self.assertNotIn("Spanish", guidance(("English",)))
             (self.folder / "guide" / "beta.md").write_text("## Short answer\n\nNo header.\n", encoding="utf-8")
             with self.assertRaisesRegex(ConfigError, "header"):
                 CompanionServer(config, "t" * 40, None, brains=[BRAIN])

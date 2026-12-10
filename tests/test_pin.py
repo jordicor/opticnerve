@@ -75,12 +75,18 @@ class PinHashTests(unittest.TestCase):
                 pin.current()
 
     def test_the_pin_command_keeps_the_hash_and_the_secrets_command_leaves_it_alone(self):
-        with temp_home(CAMERA_ENV) as home, patch("opticnerve.commands.pin.print_json") as output:
+        self.assertEqual(pin.ITERATIONS, 600_000)
+        orig_hash = pin.hash_pin
+        with (
+            temp_home(CAMERA_ENV) as home,
+            patch.object(pin, "hash_pin", lambda value, iterations=QUICK: orig_hash(value, iterations=iterations)),
+            patch("opticnerve.commands.pin.print_json") as output,
+        ):
             (home / "pin.txt").write_text("4721\n", encoding="utf-8")
             self.assertEqual(cli.main(["pin", "set", "--file", str(home / "pin.txt")]), 0)
             self.assertEqual(output.call_args.args[0], {"pin": "set", "store": "file"})
             env = paths.env_file().read_text(encoding="utf-8")
-            self.assertIn("OPTICNERVE_OWNER_PIN='pbkdf2_sha256$600000$", env)
+            self.assertIn(f"OPTICNERVE_OWNER_PIN='pbkdf2_sha256${QUICK}$", env)
             self.assertNotIn("=4721", env)
             self.assertTrue(pin.matches("4721", pin.current()))
             self.assertEqual(cli.main(["pin", "status"]), 0)
@@ -126,7 +132,8 @@ class WrongTriesTests(unittest.TestCase):
             self.assertEqual(pin.status(later)["failures"], 0, "what is not a PIN is not a wrong try")
             # A new PIN starts the count again; the old one no longer opens anything.
             pin.verify("1111", later)
-            with patch.object(pin, "ITERATIONS", QUICK):
+            orig_hash = pin.hash_pin
+            with patch.object(pin, "hash_pin", lambda value, iterations=QUICK: orig_hash(value, iterations=iterations)):
                 pin.set_pin("8642")
             self.assertEqual(pin.status(later)["failures"], 0)
             self.assertEqual(pin.verify("4721", later)["result"], "wrong")
@@ -209,6 +216,8 @@ class PinConversationTests(unittest.TestCase):
 
     def setUp(self):
         self.enterContext(patch.object(session_module, "END_GRACE_SECONDS", 0.0))
+        self.enterContext(patch.object(session_module, "PUMP_POLL_SECONDS", 0.01))
+        self.enterContext(patch.object(session_module, "TICK_SECONDS", 0.01))
         self.enterContext(patch.object(session_module, "TRANSCRIPT_WAIT_SECONDS", 0.1))
 
     def converse(self, steps: Any, pin_pad: Any = None) -> Tuple[RealtimeSession, FakeProvider, List[str], FakeElsewhere]:

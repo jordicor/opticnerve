@@ -117,7 +117,7 @@ def export_pairing(path: Path, url: str, token: str):
     ):
         raise ConfigError("Use a trusted wss://server:port/session URL for the pairing file")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"version": PROTOCOL_VERSION, "url": url, "token": token}), encoding="utf-8")
+    path.write_text(json.dumps({"url": url, "token": token}), encoding="utf-8")
 
 
 PROVIDER_LABELS = {
@@ -458,7 +458,7 @@ class CompanionServer:
                 if not isinstance(message.get("brain"), str):
                     raise ValueError("A custom instructions check needs the voice brain that will follow them")
                 brain = self._brain(message["brain"])
-                verdict = await self.reviews.verdict(text, lambda: self.review(brain, text))
+                verdict = await self.reviews.verdict(text, reviewer_for(brain), lambda: self.review(brain, text))
             except Exception as exc:
                 await peer.send(review_failed(identity, self._safe_error(exc)))
                 return
@@ -670,11 +670,12 @@ class CompanionServer:
                 brain = start_options["brain"]
                 preferences = start_options["preferences"]
                 if preferences.custom:
-                    # Checked once per text, by the model fixed for the brain chosen now, before any conversation
-                    # follows them.
+                    # Resolve this brain's reviewer even on a cache hit, before any conversation follows the text.
                     try:
                         verdict = await unless_stopped(
-                            self.reviews.verdict(preferences.custom, lambda: self.review(brain, preferences.custom))
+                            self.reviews.verdict(
+                                preferences.custom, reviewer_for(brain), lambda: self.review(brain, preferences.custom)
+                            )
                         )
                     except VoiceStopped:
                         raise

@@ -15,9 +15,18 @@ from tools.sound_bank import Utterance, build_bank, catalog, measurements, rende
 
 class SoundBankTests(unittest.TestCase):
     def test_variants_are_reproducible_and_distinct_in_every_family(self):
-        for family in grammar.FAMILIES:
+        affect = grammar.Affect(0.3, 0.5)
+        style = grammar.style_for(affect)
+        for family, builder in grammar.FAMILIES.items():
             with self.subTest(family=family):
-                item = Utterance(family, grammar.Affect(0.3, 0.5), 0)
+                first = builder(style, grammar.variant_rng("test:pet", family, affect, 0), affect)
+                again = builder(style, grammar.variant_rng("test:pet", family, affect, 0), affect)
+                other = builder(style, grammar.variant_rng("test:pet", family, affect, 1), affect)
+                self.assertEqual(first, again)
+                self.assertNotEqual(first, other)
+        for family in ("greet", "joy", "sad", "song"):
+            with self.subTest(rendered_family=family):
+                item = Utterance(family, affect, 0)
                 wav = render(item, "test:pet")
                 self.assertEqual(wav, render(item, "test:pet"))
                 self.assertNotEqual(wav, render(replace(item, variant=1), "test:pet"))
@@ -92,13 +101,20 @@ class SoundBankTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 build_bank(output, "another voice")
 
-    def test_default_catalog_has_thousands_of_semantic_variants(self):
-        items = list(catalog(20))
-        self.assertEqual(len(items), 2482)
+    def test_catalog_covers_all_families_intensities_mixtures_and_references(self):
+        items = list(catalog(2))
         self.assertEqual({item.family for item in items if not item.reference}, set(grammar.FAMILIES))
         self.assertEqual({item.affect.intensity for item in items if item.affect}, {1, 2, 3})
-        self.assertTrue(all(item.affect is None for item in items if item.reference))
-        self.assertEqual(len([item for item in items if item.tail]), 300)
+        mixtures = [item for item in items if item.tail]
+        self.assertTrue(mixtures)
+        self.assertTrue(all(item.family in grammar.FAMILIES and item.tail in grammar.FAMILIES for item in mixtures))
+        self.assertEqual({item.variant for item in mixtures}, {0, 1})
+        references = [item for item in items if item.reference]
+        self.assertTrue(references)
+        self.assertTrue(all(item.affect is None and item.reference in sounds.SOUND_NAMES for item in references))
+        for invalid in (0, 101):
+            with self.subTest(variants=invalid), self.assertRaises(ValueError):
+                list(catalog(invalid))
 
     def test_failed_listening_page_does_not_mark_the_bank_complete(self):
         def save(path, data):

@@ -1,6 +1,7 @@
 import asyncio
 import threading
 import unittest
+from functools import lru_cache
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -17,6 +18,11 @@ from opticnerve.realtime.elevenlabs import client_tool
 from opticnerve.realtime.session import RealtimeSession
 from opticnerve.realtime.tools import HEAD_TOOLS, LOOK_TOOLS, VISION_TOOLS
 from tests.scenes import view
+
+
+@lru_cache(maxsize=32)
+def pocket_jpeg(pan: int, tilt: int) -> bytes:
+    return encode(view(Pose(pan, tilt), model=POCKET3), 90)
 
 
 class SceneCamera:
@@ -52,7 +58,7 @@ class SceneCamera:
     def picture(self):
         self.pictures += 1
         self.on_picture()
-        return encode(view(Pose(-self.head[0] + self.offset, self.head[1]), model=POCKET3), 90)
+        return pocket_jpeg(-self.head[0] + self.offset, self.head[1])
 
     def stop(self):
         self.actions.append("stop")

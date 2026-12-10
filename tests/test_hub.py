@@ -537,7 +537,7 @@ class TwoCamerasOneVoiceTests(unittest.TestCase):
         cameras = {"salon": {"host": "192.0.2.11", "place": "home"}, "kitchen": {"host": "192.0.2.12", "place": "home"}}
         with temp_home({**CAMERA_ENV, "OPTICNERVE_REALTIME_DAILY_MINUTES": "5"}) as home:
             (home / "cameras.json").write_text(json.dumps(cameras), encoding="utf-8")
-            arbiter = VoiceArbiter(window_seconds=2.0)
+            arbiter = VoiceArbiter(window_seconds=0.1)
             quiet = [square(0.0005) for _ in range(50)]
             loud = {"salon": 0.1, "kitchen": 0.03}
             # One voice reaches both cameras at once. A thread that starts late on a busy machine must not

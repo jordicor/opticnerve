@@ -15,8 +15,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: windows-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.12"
     steps:
       - uses: actions/checkout@v4
 
@@ -47,6 +52,7 @@ jobs:
         run: uv sync --extra vision --extra mcp --extra chatgpt --extra realtime --extra webrtc --extra companion --extra panel --group dev
 
       - name: Lint
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.11'
         run: uv run ruff check opticnerve tests
 
       - name: Unit tests

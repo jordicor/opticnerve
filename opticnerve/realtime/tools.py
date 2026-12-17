@@ -17,6 +17,7 @@ import threading
 import uuid
 import wave
 from array import array
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Type
@@ -172,6 +173,8 @@ class ToolOutcome:
     motion: Optional[Callable[[], None]] = None
     image_context: str = ""
     image_commit: Optional[Callable[[], None]] = None
+    suggestion: Future[tuple[str, bool]] | None = None
+    pin_status: str | None = None
 
 
 def _enum_property(values: List[str], description: str) -> Dict[str, Any]:
@@ -223,6 +226,7 @@ def build_tools(
     mosaic: bool = False,
     places: Mapping[str, Sequence[str]] = {},
     pin_set: bool = False,
+    spoken_pin: bool = True,
     keypad: bool = False,
     volume: bool = False,
     skip_turn: bool = False,
@@ -496,7 +500,7 @@ def build_tools(
                     ),
                 )
             )
-        if pin_set and (mosaic or places):
+        if pin_set and (mosaic or places) and spoken_pin:
             tools.append(
                 ToolSpec(
                     "verify_pin",
@@ -508,15 +512,15 @@ def build_tools(
                     ),
                 )
             )
-            if keypad:
-                tools.append(
-                    ToolSpec(
-                        "pin_pad",
-                        "Open the PIN keypad on the computer, when your owner would rather type the PIN than say it. "
-                        "They type it there; you are told whether it was right, never the PIN.",
-                        _object({}, []),
-                    )
+        if pin_set and (mosaic or places) and keypad:
+            tools.append(
+                ToolSpec(
+                    "pin_pad",
+                    "Open the PIN keypad on the computer for your owner to type their PIN. "
+                    "You are told whether it was right, never the PIN.",
+                    _object({}, []),
                 )
+            )
         if find_person:
             tools.append(
                 ToolSpec(
@@ -543,6 +547,7 @@ def build_instructions(
     pin_set: bool = False,
     keypad: bool = False,
     proactive_vision: bool = False,
+    spoken_pin: bool = True,
 ) -> str:
     """``rooms``: those of the other cameras of this place, which look_everywhere shows (none: no such tool);
     ``places``: the other places look_at_place reaches; ``pin_set``: the owner protects them with a PIN."""
@@ -613,7 +618,12 @@ def build_instructions(
             "in a place stays there: only for your owner, look_at_place shows what the cameras of another place see "
             "now, and can turn one of them first. What you see there is for your owner alone."
         )
-    if pin_set and (rooms or places) and supports_images:
+    if pin_set and (rooms or places) and supports_images and not spoken_pin:
+        parts.append(
+            "The owner's PIN protects other cameras. Never ask for a spoken PIN or repeat a PIN. "
+            + ("When a PIN is required, use pin_pad and wait for the result." if keypad else "PIN verification is unavailable.")
+        )
+    elif pin_set and (rooms or places) and supports_images:
         parts.append(
             "Your owner protects "
             + " and ".join(name for name, on in (("look_everywhere", rooms), ("look_at_place", places)) if on)
@@ -993,8 +1003,10 @@ class ToolRunner:
                 spoken, typed = self.pin_tools
                 if not (spoken or typed):
                     raise ConfigError(
-                        f"Your owner set a PIN for {what} after this conversation began: it works from the next one"
+                        f"Your owner protects {what} with a PIN. PIN verification is unavailable in this conversation"
                     )
+                if not spoken:
+                    raise PinNeeded(f"Your owner protects {what} with a PIN: open pin_pad for them. Never ask for it aloud.")
                 raise PinNeeded(
                     f"Your owner protects {what} with a PIN: ask them to say it now, digit by digit, then call "
                     "verify_pin with those digits"
@@ -1016,8 +1028,10 @@ class ToolRunner:
             then = "a pause" if checked["then"] == "pause" else "it locks"
             raise ConfigError(f"That PIN is not right: {left} more {'try' if left == 1 else 'tries'} before {then}")
         if result == "paused":
-            raise ConfigError(f"Too many wrong PINs: the PIN works again in {checked['minutes_left']} minutes")
-        raise ConfigError("The PIN is locked after too many wrong tries: your owner unlocks it on the computer")
+            error = f"Too many wrong PINs: the PIN works again in {checked['minutes_left']} minutes"
+        else:
+            error = "The PIN is locked after too many wrong tries: your owner unlocks it on the computer"
+        return ToolOutcome({"ok": False, "error": error}, pin_status=result)
 
     def _tool_pin_pad(self, args: Dict[str, Any]) -> ToolOutcome:
         """Whether the keypad may open (the session opens it): an owner's PIN, and the conversation theirs."""
@@ -1041,9 +1055,17 @@ class ToolRunner:
             self._pin_accepted = checked.pop("hash")
         return checked
 
+    def require_other_camera_access(self, name: str) -> None:
+        if name == "look_everywhere":
+            self._owner_only("what the other cameras of this place see")
+        elif name == "look_at_place":
+            self._owner_only("what the cameras of another place see", present=True)
+        else:
+            raise ValueError(f"Unknown remote camera tool: {name}")
+
     def _tool_look_everywhere(self, args: Dict[str, Any]) -> ToolOutcome:
         assert self._mosaic is not None
-        self._owner_only("what the other cameras of this place see")
+        self.require_other_camera_access("look_everywhere")
         return ToolOutcome(
             {"ok": True, "image": "attached as the next user message: one tile per camera, named by its room"},
             image=self._mosaic(),
@@ -1051,8 +1073,7 @@ class ToolRunner:
 
     def _tool_look_at_place(self, args: Dict[str, Any]) -> ToolOutcome:
         assert self._elsewhere is not None
-        what = "what the cameras of another place see"
-        self._owner_only(what, present=True)
+        self.require_other_camera_access("look_at_place")
         given = {key: value for key, value in args.items() if value is not None}
         place = string_arg(given, "place").strip().lower()
         room = string_arg(given, "room") if "room" in given else None
@@ -1061,7 +1082,7 @@ class ToolRunner:
         turn = (number_arg(given, "pan", 0.0), number_arg(given, "tilt", 0.0)) if "pan" in given else None
         picture, result = self._elsewhere.look(place, room, turn, dry_run=self.dry_run)
         # Someone may have walked in while the pictures were taken (seconds, over the Internet).
-        self._owner_only(what, present=True)
+        self.require_other_camera_access("look_at_place")
         return ToolOutcome(
             {
                 "ok": True,

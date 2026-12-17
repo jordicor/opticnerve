@@ -6,6 +6,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 
 from ..errors import ConfigError
 from ..launcher import cli_name
@@ -275,6 +276,21 @@ class CompanionTools:
                 return None
             return self._view_generation
 
+    def view_revision(self) -> int:
+        with self._lock:
+            return self._view_generation
+
+    def awaiting_confirmation(self, identity: str) -> bool:
+        with self._lock:
+            request = self._approval
+            return bool(
+                request
+                and request.identity == identity
+                and request.code
+                and request.issued_turn is not None
+                and time.monotonic() < request.deadline
+            )
+
     def continuation_state(self) -> dict:
         """Read the live state without resetting a camera, target, route, or authorization deadline."""
         with self._lock:
@@ -284,6 +300,10 @@ class CompanionTools:
                 "session_subject_registered": self._subject is not None,
                 "authorization_remaining_seconds": self._authorization_remaining(self.audio_routes) if self.audio_routes else 0,
             }
+            request = self._approval
+            if request and request.code and request.issued_turn is not None and time.monotonic() < request.deadline:
+                # The next named REC phrase can answer the challenge. Its digits must come from fresh speech.
+                state["pending_voice_confirmation"] = {"request_id": request.identity, "description": request.description}
         state["camera"] = self.camera.status()
         return state
 
@@ -356,6 +376,16 @@ class CompanionTools:
                 }
             )
 
+    def require_tracking_view(self, identity: str, target: str) -> bytes | None:
+        """Check the current view both on delivery and on selection. Only person views retain a JPEG."""
+        with self._lock:
+            view = self._view
+            if view is None or view[0] != identity or time.monotonic() - view[2] > VIEW_SECONDS:
+                raise ConfigError("Request a new tracking view before selecting the target")
+            if view[3] != target:
+                raise ConfigError("The tracking view is for a different target type; request the matching view")
+            return view[1]
+
     def _select(self, args: dict, *, follow: bool, check_vision: Callable[[], None] | None, cancellation: int) -> dict:
         if follow and args:
             raise ConfigError("Following the registered subject takes no arguments")
@@ -364,7 +394,7 @@ class CompanionTools:
             revision = self._revision
             view_generation = self._view_generation
             self._require_current(revision)
-            reference, matcher, view = self._subject, self._matcher, self._view
+            reference, matcher = self._subject, self._matcher
             registering = args.get("register_subject", False)
             if not isinstance(registering, bool):
                 raise ConfigError("register_subject must be true or false")
@@ -389,12 +419,9 @@ class CompanionTools:
                 box = matcher.locate(image, reference)
             else:
                 identity, box = string_arg(args, "view_id"), tracking_box(args.get("box"))
-                if view is None or view[0] != identity or time.monotonic() - view[2] > VIEW_SECONDS:
-                    raise ConfigError("Request a new tracking view before selecting the target")
-                if view[3] != ("person" if registering else "object"):
-                    raise ConfigError("The tracking view is for a different target type; request the matching view")
+                image = self.require_tracking_view(identity, "person" if registering else "object")
                 if registering:
-                    reference, box = matcher.select(view[1], box)
+                    reference, box = matcher.select(image, box)
             with self._lock:
                 self._require_admitted(cancellation)
                 self._require_current(revision)
@@ -1363,7 +1390,7 @@ class CompanionTools:
 
     def _suggest(self, args: dict, vision: str, check_vision: Callable[[], None] | None) -> ToolOutcome:
         """Take the photo to edit now and draw the suggestion in the background."""
-        if self.suggestions is None or not self.camera.routes_voice or self.notify is None:
+        if self.suggestions is None or not self.camera.routes_voice:
             raise ConfigError("Suggestion pictures are not set up: the owner chooses an image model on the server")
         if vision == "off" or check_vision is None:
             raise ConfigError("Turn image sharing on before making a suggestion picture")
@@ -1378,8 +1405,19 @@ class CompanionTools:
             if self._closed:
                 raise ConfigError("This camera conversation has ended")
         images = [still] if base is None else [base, still]
-        started = self.suggestions.start(instruction, images, check_vision, self.notify)
-        return ToolOutcome({"ok": True, "photo": "a fresh Pocket still" if base is None else "the map view", **started})
+        notify = self.notify
+        pending = Future() if notify is None else None
+
+        def finished(note, ok):
+            if pending is not None:
+                pending.set_result((note, ok))
+            else:
+                notify(note)
+
+        started = self.suggestions.start(instruction, images, check_vision, finished)
+        return ToolOutcome(
+            {"ok": True, "photo": "a fresh Pocket still" if base is None else "the map view", **started}, suggestion=pending
+        )
 
     def _view_outcome(self, image, result, context):
         if result["source"]["id"] != "pocket":

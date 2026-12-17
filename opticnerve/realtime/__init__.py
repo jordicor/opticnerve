@@ -34,9 +34,14 @@ from ..proc import uv_sync_hint
 VISION_MODES = ("off", "on-demand")
 EVENT_KINDS = (
     "audio",
+    "speech_started",
+    "transcript_start",
     "transcript",
+    "transcript_stop",
     "tool_call",
     "interrupted",
+    "interaction_active",
+    "interaction_idle",
     "turn_complete",
     "paused",
     "resumed",
@@ -86,9 +91,13 @@ class RealtimeEvent:
     """One provider event, normalized.
 
     audio          pcm (s16le mono) at rate, belonging to model turn ``turn``
+    speech_started a new microphone utterance, even if the previous interaction is still active
+    transcript_start/stop  a caption stream identified by ``turn`` and ``role``, not a microphone boundary
     transcript     text fragment said by role ("user" or "assistant")
     tool_call      call_id, name and args (None when the model sent unparsable arguments)
     interrupted    the provider heard the user start speaking (and stopped its turn, if any)
+    interaction_active  the provider is still working between spoken segments or during a tool call
+    interaction_idle    the continuous provider finished processing a request
     turn_complete  the model turn ``turn`` is finished
     paused/resumed standby started / inference is ready on the same connection
     usage          provider usage counters (tokens) in ``usage``
@@ -240,7 +249,7 @@ def require_api_key(value: str, variable: str, provider: str) -> str:
 def require_proactive_video(provider: RealtimeProvider) -> None:
     """Validate the opt-in before opening devices or starting a paid conversation."""
     if not getattr(provider, "supports_proactive_video", False):
-        raise ConfigError("Proactive vision requires Gemini 4 Live in fast mode")
+        raise ConfigError("Proactive vision requires Gemini Live 1, Gemini Live Duplex 1, or Gemini 4 Live")
 
 
 def create_provider(
@@ -290,9 +299,14 @@ def create_provider(
         raise ConfigError(f"Unknown vision mode: {vision}. Use one of: {', '.join(VISION_MODES)}")
     provider: RealtimeProvider
     if name == "gemini":
-        from .gemini import GeminiLive
+        from .gemini import GEMINI_LIVE_DUPLEX_1, GeminiLive
 
-        provider = GeminiLive(config, model, voice)
+        if (model or "").strip() == GEMINI_LIVE_DUPLEX_1:
+            from .gemini_duplex import GeminiLiveDuplex
+
+            provider = GeminiLiveDuplex(config, voice)
+        else:
+            provider = GeminiLive(config, model, voice)
     elif name == "elevenlabs":
         from .elevenlabs import ElevenLabsAgent
 

@@ -20,7 +20,7 @@ It runs on your computer as a command-line tool and an MCP server. It's free and
 
 Two projects by the same author use Opticnerve as their engine. If you'd rather have a finished product than a toolkit, start with one of them:
 
-- **Jibwing**: film yourself with a DJI Osmo Pocket 3 while an AI in your earbuds frames, records and tracks with the camera. An Android app plus a server you run yourself.
+- [**Jibwing**](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators): film yourself with a DJI Osmo Pocket 3 while an AI in your earbuds frames, records and tracks with the camera. An Android app plus a server you run yourself.
 - [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): a home companion and guardian inside a pan-tilt Tapo camera. It turns to whoever calls it, chats, plays, keeps an eye on the house and gets to know its people, if they want it to.
 
 Each one is a small package on top of this engine with its own profile, documentation and app. [How they fit together](docs/product-architecture.md).
@@ -44,11 +44,11 @@ The camera is the body and the AI model is the brain. Opticnerve turns the camer
 
 ### Hears
 
-The camera's microphone, a microphone on your computer or a file. Speech-to-text runs on your computer with Whisper (CPU or NVIDIA GPU), on a server on your network, or with ElevenLabs, OpenAI or Deepgram. A rolling transcript, wake words and voice detection tell it when someone is talking to it.
+The camera's microphone, a microphone on your computer or a file. Speech-to-text runs on your computer with Whisper (CPU or NVIDIA GPU), on a server on your network, or with ElevenLabs, OpenAI or Deepgram. A rolling transcript, wake words, voice detection and optional local echo cancellation and noise cleanup (`aec-nvidia` on Windows RTX) tell it when someone is talking to it.
 
 ### Speaks
 
-Through the camera's own speaker. With no API key, it has procedural creature sounds and a babble voice unique to its name. ElevenLabs adds spoken words. For a conversation, connect a realtime voice model (Gemini Live, OpenAI Realtime, GPT-Live, xAI or ElevenLabs Agents): it answers in about a second and you can interrupt it. Long conversations carry on past each provider's session limit. The personas and built-in lines are in English and Spanish.
+Through the camera's own speaker. With no API key, it has procedural creature sounds and a babble voice unique to its name. ElevenLabs adds spoken words. For a conversation, connect a realtime voice model (Gemini Live, OpenAI Realtime, GPT-Live, xAI or ElevenLabs Agents): it answers in about a second and you can interrupt it, including turn-based models, continuous full-duplex conversation and optional proactive visual observations while you talk. Long conversations carry on past each provider's session limit. The personas and built-in lines are in English and Spanish.
 
 ### Moves
 
@@ -57,7 +57,7 @@ Pan and tilt over ONVIF, with nearly 30 gestures (nod, shake, giggle, shy peek, 
 ### Thinks with the brain you choose
 
 - **AI agents over MCP:** Claude Code, Codex, Claude Desktop and Grok Build.
-- **Realtime voice:** Gemini Live, OpenAI Realtime and GPT-Live, xAI, and ElevenLabs Agents, which can run Claude.
+- **Realtime voice:** Gemini Live (fast turns, 70+ languages with optional reasoning, continuous duplex and proactive vision), OpenAI Realtime and GPT-Live, xAI, and ElevenLabs Agents, which can run Claude.
 - **Your ChatGPT plan,** through Sign in with ChatGPT.
 - **Local models** in Ollama.
 

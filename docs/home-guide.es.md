@@ -184,14 +184,25 @@ hablarle mientras sigue en modo vivo. Tras
 `--idle-timeout` segundos sin hablar (20 por defecto) se despide y vuelve a ser mascota,
 lista para la siguiente voz.
 
-Para activar observaciones visuales durante una conversación, usa
-`live --provider gemini --model gemini-4-live --proactive-vision`. Gemini puede comentar
-cambios relevantes a partir de hasta una imagen de la cámara por segundo, usando su
-altavoz habitual. Desactivar las imágenes pausa la observación. Mientras observa, el
-silencio no cierra la conversación; se mantienen el límite por sesión y el diario,
-así que el consumo puede ser mayor. No activa el modo guardián ni los juegos y no se
-puede combinar con `--mute` o `--discreet`. El modo rápido de Gemini 4 está implementado
-y probado con dispositivos simulados; queda pendiente la prueba real de cámara y audio.
+Gemini usa el modelo configurado o, en su defecto, `gemini-4-live`. Prueba
+`live --provider gemini --model gemini-live-1` para hablar por turnos en más de
+70 idiomas. Elige `--model gemini-live-duplex-1` para conversación continua
+optimizada para inglés. La [Pocket 3 por USB](pocket3.md) usa su propio micrófono
+y un altavoz Tapo aparte. Cambiar de voz no añade al modo webcam USB los
+[controles de grabación por Wi-Fi](companion.md).
+
+Con cualquiera de los tres modelos, añade `--proactive-vision` para permitir
+observaciones a partir de hasta una imagen por segundo de la cámara actual
+durante la conversación. Duplex puede seguir observando mientras habla.
+Desactivar las imágenes pausa la observación. Mientras observa, el silencio no
+cierra la conversación. Se mantienen el límite por sesión y el diario, así que
+el consumo puede ser mayor. No activa el modo guardián ni los juegos y no se
+puede combinar con `--mute` o `--discreet`.
+
+Comprueba el estado de la cámara antes de fiarte de una respuesta hablada. En tres
+pruebas con cámaras simuladas, Duplex omitió la acción solicitada. El proveedor
+aceptó la imagen inicial. Quedan por verificar el saludo de apertura, el envío
+del resultado de la herramienta seguido de su imagen y la acústica en equipos reales.
 
 - El audio de la sala solo va al proveedor durante una conversación, que se abre al oír
   una voz en local. Límites de gasto: `OPTICNERVE_REALTIME_MAX_MINUTES` por conversación y
@@ -407,12 +418,19 @@ Pulsa Ctrl-C para terminar la partida. Si la cabeza está girada, primero vuelve
 | Cerebro externo | `aurvek-converse`, `aurvek-daemon` | un servidor [Aurvek](https://github.com/jordicor/Aurvek) |
 
 La voz en tiempo real (`live` y `realtime`) es experimental: el altavoz y el micrófono de la cámara están a
-pocos centímetros, así que habla por turnos (semidúplex) y puedes interrumpirla
+pocos centímetros, así que por defecto habla por turnos (semidúplex) y puedes interrumpirla
 hablando. No se envía nada al proveedor hasta que alguien habla (`--gate voice`, el
 valor por defecto), y las sesiones tienen límites de tiempo para que una olvidada no
 dispare la factura (`OPTICNERVE_REALTIME_MAX_MINUTES`, `OPTICNERVE_REALTIME_DAILY_MINUTES`).
 Pruébala primero con el altavoz y el micro de tu portátil con `realtime --local-audio`,
 y ejecuta `probe-echo` una vez con la cámara para que sepa cuánto eco tiene.
+
+Gemini Live Duplex 1 mantiene las mismas comprobaciones locales de apertura. Mientras
+conversáis recibe audio continuo, incluso al hablar, y decide cuándo ceder la
+palabra. Rechaza `--no-barge-in`. En Windows con una RTX y el SDK de NVIDIA
+instalado, `--audio-processing aec-nvidia` permite reducir el eco y el ruido.
+Sin cancelación de eco, usa auriculares o aísla el micrófono del altavoz.
+El control semidúplex de otros modelos no cancela el eco.
 
 Detalles: [docs/brains.md](brains.md). Escucha, transcripción y palabras de
 activación: [docs/hearing.md](hearing.md).
@@ -468,7 +486,16 @@ para el ratón y un campo para el teclado): ni el modelo ni el proveedor de voz 
 de voz; nada más lo guarda (las frases que dijeron un PIN, bueno o malo, quedan fuera de la memoria del
 sitio, del log y de una conversación que pasa a otra cámara). Tres intentos fallidos seguidos lo pausan
 15 minutos; seis lo bloquean hasta `pin unlock`. `pin status` muestra su estado y `pin clear --yes` lo
-quita. Cada cámara guarda su propia casa (mapa, diario y panorámica), en
+quita.
+
+Duplex contrasta el PIN hablado con una transcripción local nueva. Si no hay
+reconocimiento de voz local, utiliza el teclado cuando esté disponible.
+Las transcripciones pueden llegar tarde o por fragmentos. Si el sistema no
+identifica toda la respuesta, puede omitir frases posteriores con números o con
+palabras como «un», «una» o «one» en los registros, la memoria y los traspasos
+entre cámaras durante el resto de esa conversación.
+
+Cada cámara guarda su propia casa (mapa, diario y panorámica), en
 `cameras/NOMBRE/`; su `room` (por defecto, el nombre del perfil) es como la llaman las demás
 cámaras del sitio; su `place` (por defecto, el nombre del perfil) guarda las conversaciones y lo que la mascota sabe allí, y su `model` (C210 o C200; `OPTICNERVE_CAMERA_MODEL`
 para la cámara del `.env`) elige la lente y la cabeza medidas con las que se hace su

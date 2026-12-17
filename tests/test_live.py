@@ -995,6 +995,9 @@ class LiveSettingsTests(unittest.TestCase):
             with patch("opticnerve.realtime.create_provider", return_value=probe):
                 with self.assertRaisesRegex(ConfigError, "Gemini 4 Live"):
                     LiveCamera(config, parser.parse_args(["live", "--proactive-vision"]), hub, None, [])
+                probe.continuous = True
+                with self.assertRaisesRegex(ConfigError, "--no-barge-in"):
+                    LiveCamera(config, parser.parse_args(["live", "--no-barge-in"]), hub, None, [])
 
     def test_the_minds_still_camera_takes_the_place_of_the_recognition_stream(self):
         from opticnerve.commands.live import LiveCamera

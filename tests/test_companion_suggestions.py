@@ -20,7 +20,7 @@ from opticnerve.realtime.tools import LOOK_TOOLS, VISION_TOOLS, ToolRunner
 
 from .helpers import AsyncTestCase, temp_home
 from .test_companion_views import PhoneCamera
-from .test_realtime import FakeMic, FakeOut, FakeProvider, end_after
+from .test_realtime import FakeContinuousProvider, FakeMic, FakeOut, FakeProvider, end_after, mic_item
 
 
 def photo(width=1280, height=720, value=90, extension=".jpg") -> bytes:
@@ -200,6 +200,45 @@ class SuggestionToolTests(unittest.TestCase):
 
 
 class SuggestionSessionTests(AsyncTestCase):
+    async def test_duplex_keeps_the_real_call_pending_while_audio_and_other_tools_continue(self):
+        with temp_home(), patch("opticnerve.realtime.session.END_GRACE_SECONDS", 0):
+            config = Config.load()
+            camera = SuggestionCamera()
+            editor = FakeEditor()
+            editor.release.clear()
+            tools = CompanionTools(camera, "Mochi", suggestions=Suggestions(editor, camera.show_suggestion))
+            mic = FakeMic([], end=False)
+
+            async def script(provider):
+                provider.emit(kind="tool_call", call_id="s", name="show_suggestion", args={"instruction": "stand left"})
+                while not editor.calls:
+                    await asyncio.sleep(0.01)
+                mic.queue.put(mic_item(0.1))
+                provider.emit(kind="tool_call", call_id="sources", name="vision_sources", args={})
+                await provider.wait_results(1)
+                while not provider.audio:
+                    await asyncio.sleep(0.01)
+                editor.release.set()
+                await provider.wait_results(2)
+
+            provider = FakeContinuousProvider(end_after(script))
+            session = RealtimeSession(
+                config,
+                provider,
+                RecordingBody(config),
+                mic,
+                FakeOut(),
+                vision=VisionState("on-demand"),
+                companion=tools,
+                gate="always",
+                log=lambda text: None,
+            )
+            await asyncio.wait_for(session.run(), 3)
+            self.assertEqual([result[0] for result in provider.results], ["sources", "s", "end"])
+            self.assertEqual(provider.results[1][2]["suggestion"], "shown")
+            self.assertEqual(provider.texts, [])
+            self.assertEqual(len(camera.shown), 1)
+
     async def test_the_voice_model_is_told_when_the_picture_is_on_the_screen(self):
         with (
             temp_home(),

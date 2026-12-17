@@ -24,7 +24,7 @@ from opticnerve.realtime.processing import (
 from opticnerve.realtime.session import RealtimeSession, VoiceGate
 
 from .helpers import temp_home
-from .test_realtime import FakeMic, FakeOut, FakeProvider, square
+from .test_realtime import FakeAttention, FakeContinuousProvider, FakeMic, FakeOut, FakeProvider, square
 
 QUIET = bytes(640)
 VOICE = square(0.01)
@@ -69,6 +69,109 @@ class AudioProcessingTests(unittest.TestCase):
         self.assertEqual(gate.preroll(), [QUIET] * 5 + [VOICE] * 10)
         self.assertFalse(gate.feed(VOICE, 1.0, trusted=False))
         self.assertEqual(gate.preroll(), [])
+
+    def test_duplex_uses_local_speech_only_to_open_the_conversation(self):
+        provider = FakeContinuousProvider()
+        provider.name = "gemini"
+        with self.assertRaisesRegex(ConfigError, "--no-barge-in"):
+            RealtimeSession(
+                self.config,
+                provider,
+                RecordingBody(self.config),
+                FakeMic([]),
+                FakeOut(),
+                barge_in=False,
+                log=lambda line: None,
+            )
+        out = FakeOut(speaking=True)
+        # Ignore the pet's own sound. The classifier detects quiet speech below the energy threshold.
+        blocked = iter(["speaking"] * 12)
+        frames = [QUIET] * 5 + [VOICE] * 10 + [QUIET] * 2 + [VOICE] * 16
+        mic = FakeMic([(time.monotonic(), frame, 0.00001) for frame in [VOICE] * 12 + frames])
+        session = RealtimeSession(
+            self.config,
+            provider,
+            RecordingBody(self.config),
+            mic,
+            out,
+            gate="voice",
+            attention=FakeAttention(looking=True, named=None),
+            input_gate=lambda: next(blocked, None),
+            local_activity=True,
+            log=lambda line: None,
+        )
+        summary = asyncio.run(asyncio.wait_for(session.run(), 3))
+        self.assertEqual(summary["opened_because"], "looking")
+        self.assertTrue(summary["local_activity"])
+        self.assertEqual(summary["barge_ins"], 0)
+        self.assertEqual(session._local_turn, 1)
+        self.assertEqual(provider.audio, frames)
+        self.assertFalse(getattr(provider, "manual_activity", False))
+        self.assertEqual(out.cleared, 0)
+        self.assertEqual(provider.cancels, [])
+
+    def test_duplex_quiet_cleaned_speech_unblocks_history_and_tracks_activity(self):
+        provider = FakeContinuousProvider()
+        provider.name = "gemini"
+        out = FakeOut(speaking=True)
+        mic = FakeMic([], end=False)
+        clock = [100.0]
+        frames = [QUIET] * 2 + [VOICE] * 10 + [QUIET] * 2
+        session = RealtimeSession(
+            self.config,
+            provider,
+            RecordingBody(self.config),
+            mic,
+            out,
+            gate="always",
+            history=lambda audience: [("user", "Earlier question")],
+            local_activity=True,
+            clock=lambda: clock[0],
+            log=lambda line: None,
+        )
+        self.assertIsNotNone(session._local_speech)
+        self.assertIsNone(session._speech_activity)
+
+        async def check():
+            task = asyncio.create_task(session.run())
+            try:
+                async with asyncio.timeout(2):
+                    while session._connected_at is None:
+                        await asyncio.sleep(0.005)
+                self.assertTrue(session._fresh_voice_required)
+                self.assertEqual(session._last_activity, 100.0)
+                provider.emit(kind="tool_call", call_id="early", name="look_at", args={"pan": 0.2, "tilt": 0.0})
+                await provider.wait_results(1)
+                self.assertFalse(provider.results[0][2]["ok"])
+
+                clock[0] = 105.0
+                for frame in frames:
+                    mic.queue.put((clock[0], frame, 0.00001))
+                async with asyncio.timeout(2):
+                    while session._fresh_voice_required or len(provider.audio) < len(frames):
+                        await asyncio.sleep(0.005)
+                self.assertTrue(session._fresh_voice_heard)
+                self.assertEqual(session._local_turn, 1)
+                self.assertEqual(session._speech_turn, 1)
+                self.assertEqual(session._last_activity, 105.0)
+
+                provider.emit(kind="tool_call", call_id="fresh", name="look_at", args={"pan": 0.2, "tilt": 0.0})
+                await provider.wait_results(2)
+                self.assertTrue(provider.results[1][2]["ok"])
+                session.request_stop()
+                return await asyncio.wait_for(task, 2)
+            finally:
+                if not task.done():
+                    session.request_stop()
+                    await asyncio.gather(task, return_exceptions=True)
+
+        summary = asyncio.run(check())
+        self.assertTrue(summary["local_activity"])
+        self.assertEqual(summary["barge_ins"], 0)
+        self.assertEqual(provider.audio, frames)
+        self.assertFalse(getattr(provider, "manual_activity", False))
+        self.assertEqual(out.cleared, 0)
+        self.assertEqual(provider.cancels, [])
 
     def make_session(self, **kwargs):
         provider = FakeProvider()

@@ -20,7 +20,7 @@ Sie läuft auf deinem Computer als Kommandozeilenwerkzeug und als MCP-Server. Si
 
 Zwei Projekte desselben Autors nutzen Opticnerve als Engine. Wenn dir ein fertiges Produkt lieber ist als ein Baukasten, fang mit einem davon an:
 
-- **Jibwing**: Filme dich mit einer DJI Osmo Pocket 3, während eine KI in deinen Kopfhörern mit der Kamera den Bildausschnitt bestimmt, aufnimmt und Motive verfolgt. Eine Android-App plus ein Server, den du selbst betreibst.
+- [**Jibwing**](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators): Filme dich mit einer DJI Osmo Pocket 3, während eine KI in deinen Kopfhörern mit der Kamera den Bildausschnitt bestimmt, aufnimmt und Motive verfolgt. Eine Android-App plus ein Server, den du selbst betreibst.
 - [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): ein Begleiter und Wächter für dein Zuhause, der in einer schwenkbaren Tapo-Kamera wohnt. Er dreht sich zu dem, der ihn ruft, plaudert, spielt, behält das Haus im Blick und lernt seine Menschen kennen, wenn sie das möchten.
 
 Beide sind kleine Pakete auf Basis dieser Engine, jeweils mit eigenem Profil, eigener Dokumentation und eigener App. [Wie sie zusammenpassen](docs/product-architecture.md) (auf Englisch).
@@ -44,11 +44,11 @@ Die Kamera ist der Körper, das KI-Modell das Gehirn. Opticnerve macht aus den S
 
 ### Hören
 
-Das Mikrofon der Kamera, ein Mikrofon an deinem Computer oder eine Datei. Die Umwandlung von Sprache in Text läuft auf deinem Computer mit Whisper (CPU oder NVIDIA-GPU), auf einem Server in deinem Netzwerk oder über ElevenLabs, OpenAI oder Deepgram. Ein fortlaufendes Transkript, Aktivierungswörter und Sprachaktivitätserkennung zeigen der Kamera, wann jemand mit ihr spricht.
+Das Mikrofon der Kamera, ein Mikrofon an deinem Computer oder eine Datei. Die Umwandlung von Sprache in Text läuft auf deinem Computer mit Whisper (CPU oder NVIDIA-GPU), auf einem Server in deinem Netzwerk oder über ElevenLabs, OpenAI oder Deepgram. Ein fortlaufendes Transkript, Aktivierungswörter, Sprachaktivitätserkennung sowie optionale lokale Echounterdrückung und Rauschunterdrückung (`aec-nvidia` unter Windows mit RTX) zeigen der Kamera, wann jemand mit ihr spricht.
 
 ### Sprechen
 
-Über den eigenen Lautsprecher der Kamera. Ohne API-Schlüssel hat sie prozedural erzeugte Kreaturenlaute und ein Gebrabbel mit einer Stimme, die für jeden Namen anders klingt. Mit ElevenLabs spricht sie echte Worte. Für ein Gespräch verbindest du ein Echtzeit-Sprachmodell (Gemini Live, OpenAI Realtime, GPT-Live, xAI oder ElevenLabs Agents): Es antwortet in etwa einer Sekunde, und du kannst es unterbrechen. Lange Gespräche laufen über das Sitzungslimit des jeweiligen Anbieters hinaus weiter. Die Personas und die eingebauten Sätze gibt es auf Englisch und Spanisch.
+Über den eigenen Lautsprecher der Kamera. Ohne API-Schlüssel hat sie prozedural erzeugte Kreaturenlaute und ein Gebrabbel mit einer Stimme, die für jeden Namen anders klingt. Mit ElevenLabs spricht sie echte Worte. Für ein Gespräch verbindest du ein Echtzeit-Sprachmodell (Gemini Live, OpenAI Realtime, GPT-Live, xAI oder ElevenLabs Agents): Es antwortet in etwa einer Sekunde, und du kannst es unterbrechen – mit rundenbasierten Modellen, kontinuierlichem Vollduplex-Gespräch und optionalen proaktiven visuellen Beobachtungen während des Gesprächs. Lange Gespräche laufen über das Sitzungslimit des jeweiligen Anbieters hinaus weiter. Die Personas und die eingebauten Sätze gibt es auf Englisch und Spanisch.
 
 ### Bewegen
 
@@ -57,7 +57,7 @@ Schwenken und Neigen über ONVIF, mit fast 30 Gesten (Nicken, Kopfschütteln, Ki
 ### Denken mit dem Gehirn deiner Wahl
 
 - **KI-Agenten über MCP:** Claude Code, Codex, Claude Desktop und Grok Build.
-- **Echtzeit-Sprache:** Gemini Live, OpenAI Realtime und GPT-Live, xAI sowie ElevenLabs Agents, das auch mit Claude laufen kann.
+- **Echtzeit-Sprache:** Gemini Live (schnelle Wechsel, über 70 Sprachen mit optionalem Reasoning, kontinuierliches Duplex und proaktives Sehen), OpenAI Realtime und GPT-Live, xAI sowie ElevenLabs Agents, das auch mit Claude laufen kann.
 - **Dein ChatGPT-Plan,** über Sign in with ChatGPT.
 - **Lokale Modelle** in Ollama.
 

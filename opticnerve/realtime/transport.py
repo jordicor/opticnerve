@@ -84,6 +84,7 @@ class WebSocketAdapter(EventStream):
         self._reader: Optional["asyncio.Task[None]"] = None
         self._ready: Optional[asyncio.Event] = None
         self._replacing = False
+        self._rotation_requested = False
 
     # --- for subclasses ----------------------------------------------------------------
 
@@ -116,19 +117,22 @@ class WebSocketAdapter(EventStream):
         except (OSError, TimeoutError, WebSocketException) as exc:
             raise RuntimeError(f"Could not connect to {self.description}: {mask_secret(str(exc)) or type(exc).__name__}") from exc
 
+    async def _wait_ready(self) -> None:
+        if self._ready is None:
+            raise RuntimeError(f"{self.description} is not connected")
+        if not self._ready.is_set():
+            try:
+                await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT_SECONDS)
+            except TimeoutError as exc:
+                raise RuntimeError(f"{self.description} did not come back within {CONNECT_TIMEOUT_SECONDS:g}s") from exc
+
     async def _send_json(self, message: Dict[str, Any]) -> None:
         """Send once the session is set up; waits while resume() replaces the socket, and sends on the new one what
         the old one closed under (resume clears ready before it closes it, then puts another in its place)."""
         from websockets.exceptions import ConnectionClosed
 
-        if self._ready is None:
-            raise RuntimeError(f"{self.description} is not connected")
         while True:
-            if not self._ready.is_set():
-                try:
-                    await asyncio.wait_for(self._ready.wait(), CONNECT_TIMEOUT_SECONDS)
-                except TimeoutError as exc:
-                    raise RuntimeError(f"{self.description} did not come back within {CONNECT_TIMEOUT_SECONDS:g}s") from exc
+            await self._wait_ready()
             ws = self._ws
             if ws is None:
                 raise RuntimeError(f"{self.description} is not connected")
@@ -136,8 +140,20 @@ class WebSocketAdapter(EventStream):
                 await ws.send(json.dumps(message))
                 return
             except ConnectionClosed as exc:
+                await self._drain_rotation_notice(ws)
                 if ws is self._ws and self._ready.is_set():
                     raise RuntimeError(f"{self.description} closed the connection ({_close_detail(exc)})") from exc
+
+    async def _drain_rotation_notice(self, ws: Any) -> None:
+        # The WebSocket may process Close before our reader sees the preceding Duplex rotation notice.
+        if (
+            getattr(self, "continuous", False)
+            and ws is self._ws
+            and ws.close_code == 1000
+            and self._reader is not None
+            and self._reader is not asyncio.current_task()
+        ):
+            await asyncio.shield(self._reader)
 
     async def _send_raw(self, message: Dict[str, Any]) -> None:
         """Send now (handshake messages, before the session is ready)."""
@@ -166,7 +182,8 @@ class WebSocketAdapter(EventStream):
         """The handshake is over: start reading and let queued sends through."""
         assert self._ready is not None
         self._reader = asyncio.create_task(self._read_loop(self._ws))
-        self._ready.set()
+        if not self._rotation_requested:
+            self._ready.set()
 
     async def _replace_socket(self) -> None:
         """Close the current socket without ending events() (session resumption)."""
@@ -223,5 +240,7 @@ class WebSocketAdapter(EventStream):
             return
         if self._closing or self._replacing:
             return
+        if self._rotation_requested and ws.close_code == 1000:
+            return  # The announcement can reach the session after the old reader exits.
         self._emit(RealtimeEvent(kind="error", message=f"{self.description} closed the connection ({detail})", fatal=True))
         self._emit(None)

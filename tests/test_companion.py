@@ -34,7 +34,7 @@ from opticnerve.realtime import ToolSpec
 from opticnerve.spoken_languages import LANGUAGES, configured, instruction
 
 from .helpers import AsyncTestCase, phone_audio_state, temp_home
-from .test_realtime import FakeProvider, square
+from .test_realtime import FakeContinuousProvider, FakeProvider, square
 
 JPEG = b"\xff\xd8test\xff\xd9"
 
@@ -292,6 +292,32 @@ class AttentionTests(unittest.TestCase):
 
 
 class StartupTests(unittest.TestCase):
+    def test_gemini_choices_keep_the_configured_model_and_its_thinking_level(self):
+        with temp_home(), patch("opticnerve.live.local_transcriber", return_value=lambda pcm, rate: ""):
+            config = dataclasses.replace(
+                Config.load(),
+                gemini_api_key="g-test",
+                realtime_provider="gemini",
+                realtime_model="gemini-live-1",
+                realtime_thinking="high",
+                realtime_voice="Kore",
+            )
+            server = CompanionServer(config, "t" * 40, None)
+            server.check()
+            live, fast, duplex = server.brains
+            self.assertIs(server._brain(None), live)
+            self.assertEqual([live["label"], fast["label"]], ["Gemini Live 1", "Gemini 4 Live"])
+            self.assertIn("70+ languages", live["detail"])
+            self.assertIn("optimized for English", duplex["detail"])
+            self.assertTrue(all(brain["proactive_video"] for brain in server.brains))
+            for brain, model, thinking in (
+                (fast, "gemini-4-live", ""),
+                (duplex, "gemini-live-duplex-1", "medium"),
+                (live, "gemini-live-1", "high"),
+            ):
+                provider = server._provider("on-demand", server._brain(brain["id"]), "auto")
+                self.assertEqual((provider.model, provider.thinking, provider.voice), (model, thinking, "Kore"))
+
     def test_selected_brain_capabilities_override_an_adapters_generic_image_support(self):
         brain = {"id": "voice-only", "provider": "elevenlabs", "model": "audio-model", "vision": False}
         with temp_home():
@@ -565,7 +591,7 @@ class ServerTests(AsyncTestCase):
         self.languages_used = []
 
         def provider_factory(vision, brain, language):
-            provider = self.provider if not self.providers else FakeProvider()
+            provider = self.provider if not self.providers else type(self.provider)()
             self.providers.append(provider)
             self.brains_used.append(brain["id"])
             self.languages_used.append(language)
@@ -970,6 +996,7 @@ class ServerTests(AsyncTestCase):
             while not first.audio:
                 await asyncio.sleep(0.01)
         first.emit(kind="transcript", role="user", text="Let's film the lighthouse.")
+        first.emit(kind="interaction_active")
         first.emit(kind="tool_call", name="start_recording", call_id="record", args={})
         await asyncio.wait_for(first.wait_results(1), 3)
         first.emit(kind="transcript", role="assistant", text="Recording.")
@@ -1033,11 +1060,20 @@ class ServerTests(AsyncTestCase):
         self.assertIn(("assistant", "Framing adjusted."), third.histories[0])
         self.assertEqual(len(checks), 4)
 
-    async def test_phone_rec_notice_precedes_audio_and_named_stop_restores_free_speech(self):
+    async def recording_confirmation(self):
         from websockets.asyncio.client import connect
 
-        words = iter(("I was telling Mochi a story", "Mochi, stop recording"))
-        attention = Attention(None, "Mochi", lambda pcm, rate: next(words))
+        from .test_companion_views import PhoneCamera
+
+        self.provider = FakeContinuousProvider()
+        self.app.brains[0]["proactive_video"] = True
+        self.camera = PhoneCamera()
+        self.camera.can_track = True
+        self.camera.command_audio = phone_audio_state
+        self.camera.object_view = lambda: (JPEG, "a" * 32, phone_audio_state())
+        self.camera.audio_input = self.camera.audio_input_mode = None
+        words = ["I was telling Mochi a story", "Mochi, track the white horse"]
+        attention = Attention(None, "Mochi", lambda pcm, rate: words.pop(0))
         self.enterContext(patch("opticnerve.companion.server.prepare_attention", return_value=("Mochi", attention)))
         self.enterContext(patch("opticnerve.companion.server.HEARTBEAT_SECONDS", 5))
         client = await connect(self.url)
@@ -1054,7 +1090,14 @@ class ServerTests(AsyncTestCase):
         policy = {"require_headset": True, "require_confirmation": True, "authorization_seconds": 0}
         await client.send(
             json.dumps(
-                {"type": "start", "command_policy": policy, "ai_language": "auto", "custom_instructions": "", "vision": "off"}
+                {
+                    "type": "start",
+                    "command_policy": policy,
+                    "ai_language": "auto",
+                    "custom_instructions": "",
+                    "vision": "on-demand",
+                    "pocket_coaching": True,
+                }
             )
         )
         await self.receive(client, "audio_config")
@@ -1062,22 +1105,87 @@ class ServerTests(AsyncTestCase):
         await self.receive(client, "listening")
         self.camera.recording = True
         await client.send(json.dumps({"type": "recording_state", "recording": True}))
-        await self.speech(client)
-        await self.speech(client)
+        await self.speech(client)  # Name in the middle of narration. This must not connect.
+
+        async def named_request():
+            await self.speech(client)
+            await self.receive(client, "talking")
+            provider = self.providers[-1]
+            async with asyncio.timeout(3):
+                while bytes(3200) not in provider.audio:  # Wait for the pause after the named phrase.
+                    await asyncio.sleep(0.01)
+            return provider
+
+        first = await named_request()
+        first.emit(kind="interaction_active")
+        first.emit(
+            kind="tool_call",
+            name="camera_tracking_view",
+            call_id="view",
+            args={"target": "object", "description": "the white horse"},
+        )
+        await asyncio.wait_for(first.wait_results(1), 3)
+        request = first.results[0][2]
+        self.assertTrue(request["confirmation_required"], request)
+        args = {"request_id": request["request_id"], "code": request["confirmation_code"]}
+        await asyncio.sleep(0.03)  # Capture the pause strictly after delivery, even on a coarse clock.
+        for _ in range(7):
+            await client.send(b"\x01" + bytes(3200))  # A real microphone pause after delivery.
+        first.emit(kind="interaction_idle")
+        await self.receive(client, "listening")
+        self.assertTrue(first.closed)
+        self.assertEqual(first.images, [JPEG])  # Only the requested view, never coaching during REC.
+        return client, words, args, named_request
+
+    async def test_manual_rec_stop_keeps_the_first_free_spoken_confirmation(self):
+        client, words, args, _ = await self.recording_confirmation()
+        words.append("Yes " + args["code"])
+        self.camera.recording = False
+        await client.send(json.dumps({"type": "recording_state", "recording": False}))
+        speech = square(0.14, 100, 16000)
+        for pcm in [speech] + [bytes(3200)] * 7:
+            await client.send(b"\x01" + pcm)
         await self.receive(client, "talking")
+        second = self.providers[-1]
         async with asyncio.timeout(3):
-            while not self.provider.audio:
+            while len(second.audio) < 8:
                 await asyncio.sleep(0.01)
-        self.provider.emit(kind="tool_call", name="stop_recording", call_id="stop", args={})
-        await asyncio.wait_for(self.provider.wait_results(1), 3)
+        self.assertEqual(second.audio[0], speech)
+        second.emit(kind="tool_call", name="camera_confirm_command", call_id="confirm", args=args)
+        await asyncio.wait_for(second.wait_results(1), 3)
+        self.assertTrue(second.results[0][2]["ok"], second.results[0])
+        self.assertEqual(words, [])
+
+    async def test_phone_rec_notice_precedes_audio_and_named_stop_restores_free_speech(self):
+        client, words, args, named_request = await self.recording_confirmation()
+        # One name check of the prefix, one local confirmation from the entire new phrase.
+        words.extend(["Mochi, yes " + args["code"]] * 2)
+        second = await named_request()
+        self.assertIn(args["request_id"], second.connected[0][0])
+        second.emit(kind="interaction_active")
+        second.emit(kind="tool_call", name="camera_confirm_command", call_id="confirm", args=args)
+        await asyncio.wait_for(second.wait_results(1), 3)
+        self.assertTrue(second.results[0][2]["ok"], second.results[0])
+        second.emit(kind="interaction_idle")
+        await self.receive(client, "listening")
+        self.assertTrue(second.closed)
+        self.assertEqual(second.images, [])
+        words.append("Mochi, stop recording")
+        third = await named_request()
+        third.emit(kind="tool_call", name="stop_recording", call_id="stop", args={})
+        await asyncio.wait_for(third.wait_results(1), 3)
         self.assertFalse(self.camera.recording)
         ordinary = square(0.21, 100, 16000)
         await client.send(b"\x01" + ordinary)
         async with asyncio.timeout(3):
-            while ordinary not in self.provider.audio:
+            while ordinary not in third.audio:
                 await asyncio.sleep(0.01)
-        self.assertFalse(self.provider.closed)
-        self.assertEqual(list(words), [])
+        self.assertFalse(third.closed)
+        self.assertEqual(words, [])
+        await client.send(json.dumps({"type": "voice_stop", "reason": "End conversation"}))
+        await self.receive(client, "voice_ended")
+        self.assertTrue(third.closed)
+        self.assertFalse(self.camera.closed)
 
     async def test_provider_failure_ends_only_the_voice_and_keeps_recording(self):
         async def failed_connect(*args):

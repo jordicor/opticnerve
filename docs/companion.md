@@ -60,23 +60,37 @@ Subject regions are model-selected boxes, not person identification.
 
 Settings, voice authorization, phone views and Pocket coaching require APK and server builds of the same protocol.
 
-### Gemini 4 Live and Pocket visual coaching
+### Gemini Live and Pocket visual coaching
 
-Gemini now defaults to `gemini-4-live` in fast mode. Leave
-`OPTICNERVE_REALTIME_THINKING` empty or use `minimal`. Deeper Gemini 4 reasoning
-levels fail before connecting because their interaction lifecycle is not integrated.
-Existing explicitly configured models and the other providers remain available.
+Before starting a conversation, open **Voice brain** on Android and choose
+**Gemini Live**. The server lists its configured model first and the app remembers
+your selection. Changing models in the app leaves the server configuration intact.
 
-On Android, select **Gemini Live / gemini-4-live**, enable **Share camera views**,
-then opt into **Pocket visual coaching** before starting the conversation. After
+| Voice brain choice | When to choose it |
+| --- | --- |
+| Gemini 4 Live | Fast turns. The default when Gemini has no configured model. |
+| Gemini Live 1 | Turn-based speech in more than 70 languages, with optional reasoning. |
+| Gemini Live Duplex 1 | Continuous conversation optimized for English. It can keep listening through its replies and may skip camera actions. |
+
+The configured model keeps its `OPTICNERVE_REALTIME_THINKING` setting. A different
+Gemini model selected in the app uses its own default. See the [voice settings](brains.md).
+
+**Check the camera state on screen.** In three trials using synthetic speech
+and simulated cameras, Duplex did not call the requested camera tool. An initial
+image reached the provider. An opening greeting and the tool result followed by
+its image remain unverified with Duplex. The new Gemini models still need
+physical recording and acoustic tests.
+
+For any of these three models, enable **Share camera views**, then opt into
+**Pocket visual coaching** before starting the conversation. After
 you call the companion's name, it receives up to one Pocket preview image per second
-and may offer short framing tips when the scene changes. This uses Google's native
-Proactive Video, your Gemini API key, and more provider usage than requested glances.
-It is not a 30/60 fps video upload. Native ActiveTrack still handles ongoing tracking.
+and may offer short framing tips when the scene changes. Periodic images and extra
+replies can increase Gemini usage. Native ActiveTrack still handles ongoing tracking.
 
 Coaching pauses while tools run, a spoken confirmation or tracking view is pending,
-an explicit glance awaits its response, the voice is playing, image sharing is off,
-or the phone is the default AI view. Returning to Pocket resumes it. Phone glances,
+an explicit glance awaits its response, recording is active, image sharing is off,
+or the phone is the default AI view. During speech playback, Gemini 4 Live and
+Gemini Live 1 pause coaching while Duplex can continue. Returning to Pocket resumes it. Phone glances,
 settings, histograms, maps, tracking and recording keep their existing behavior.
 Only the Pocket preview is observed periodically; phone cameras remain on demand.
 The model is instructed to offer advice, not treat observations as requests to act.
@@ -459,8 +473,13 @@ the exchange. The next addressed request carries the recent conversation and loc
 With the OpenAI Realtime GA adapter, connected voice segments also request input transcription
 so the next connection can recover the user's side of the conversation. This can add transcription
 usage during active voice. Local standby opens no voice or cloud transcription connection.
-The local detector follows the noise floor. A short pause ends the authorized phrase, with a
-30-second input limit if sustained noise masks the pause.
+The local detector follows the noise floor. It checks up to the first 1.5 seconds
+for the name. A 0.6-second pause ends the admitted phrase, with a 30-second input
+limit if sustained noise masks the pause. Pause before resuming narration.
+For a confirmation during REC, pause and begin the answer with the name too.
+The original deadline still applies. A requested image can accompany an authorized
+action. Duplex receives silence during the remaining reply. A pause in its captions
+or a brief idle report during your phrase cannot authorize another request.
 Stopping REC restores an already opened conversation without another name. Manual recording alone
 never opens voice, and ending voice on the phone also ends local listening.
 For in-process Whisper on a busy CPU, add `--listening-cpu-threads 2` (or `1`) to the server
@@ -727,8 +746,8 @@ uses its configured ID for its separate TTS request; it fails before TTS if no I
 Whatever `--provider` is, the phone may pick another brain under
 **Voice brain** before each conversation, and remembers the choice. It goes in up to three steps:
 the family (**Gemini Live** and **OpenAI Live** when their keys are configured, **ElevenLabs Agent**
-with `ELEVENLABS_API_KEY`), then for an agent the model's provider (Claude, GPT, Gemini, Qwen...)
-and the model, newest first (Claude: Opus 5.5, Sonnet 5.5, Haiku 5.5, Opus 5...). The server reads
+with `ELEVENLABS_API_KEY`), then the model for Gemini Live. For an agent, choose its provider
+(Claude, GPT, Gemini, Qwen...) and the model, newest first. The server reads
 the agent LLMs from ElevenLabs once when it starts (`GET /v1/convai/llm/list`) and offers the
 current ones that call tools; a model that takes no pictures is marked *voice only* and the phone
 does not offer image sharing with it. The brain given with `--provider`/`--model` comes first and is

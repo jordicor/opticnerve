@@ -59,6 +59,43 @@ class VoiceAuthorizationTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self.setting(request_id=pending["request_id"])
 
+    def test_delegated_confirmation_after_rec_standby_uses_the_new_microphone_timeline(self):
+        from opticnerve.body import RecordingBody
+        from opticnerve.config import Config
+        from opticnerve.realtime import RealtimeEvent
+        from opticnerve.realtime.openai_live import OpenAILive
+        from opticnerve.realtime.session import RealtimeSession
+
+        from .helpers import temp_home
+        from .test_realtime import FakeMic, FakeOut
+
+        self.enterContext(temp_home({"OPENAI_API_KEY": "test"}))
+        config = Config.load()
+        provider = OpenAILive(config)
+        session = RealtimeSession(
+            config, provider, RecordingBody(config), FakeMic([], rate=provider.input_rate), FakeOut(provider.output_rate)
+        )
+
+        def speak(key, start, text):
+            session.provider._handle(
+                {"type": "session.input_transcript.delta", "start_ms": start, "end_ms": start + 700, "delta": text}
+            )
+            session.provider._handle({"type": "session.delegation.created", "delegation": {"id": key}, "offset_ms": start + 800})
+            return RealtimeEvent("tool_call", turn=key)
+
+        pending = self.setting()
+        args = {"request_id": pending["request_id"], "code": pending["confirmation_code"]}
+        command = speak("command", 12000, "Set white balance to 6000")
+        issued = session._current_utterance(command, 0)
+        self.tools.bind_command_utterance(args["request_id"], issued[0])
+        cancellation = self.tools.admit("camera_confirm_command")
+        with self.assertRaisesRegex(ConfigError, "new microphone utterance"):
+            self.tools.confirm_command(args, session._current_utterance(command, 0), cancellation)
+        session.provider = session.provider.fresh()
+        answer = speak("answer", 0, "Yes " + args["code"])
+        self.assertIsNone(session._current_utterance(command, 0))
+        self.assertTrue(self.tools.confirm_command(args, session._current_utterance(answer, 0), cancellation).result["ok"])
+
     def test_default_asks_every_time_and_disabling_code_still_checks_phone_audio(self):
         pending = self.setting()
         self.confirm(pending)

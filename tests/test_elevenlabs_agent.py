@@ -286,14 +286,17 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(
                 [(brain["family"], brain["vendor"], brain["choice"], brain["vision"]) for brain in brains],
                 [
-                    ("Gemini Live", "", "gemini-4-live", True),
+                    ("Gemini Live", "", "Gemini 4 Live (fast turns)", True),
+                    ("Gemini Live", "", "Gemini Live 1 (70+ languages)", True),
+                    ("Gemini Live", "", "Gemini Live Duplex 1 (continuous, best in English)", True),
                     ("OpenAI Live", "", "gpt-live-1.1", True),
                     ("ElevenLabs Agent", "Claude", "Opus 5.5", True),
                     ("ElevenLabs Agent", "GLM", "GLM 52", False),
                 ],
             )
-            self.assertEqual(brains[2]["id"], "elevenlabs:claude-opus-5-5")
-            self.assertEqual(brains[2]["label"], "Claude Opus 5.5")
+            self.assertEqual(brains[2]["id"], "gemini:gemini-live-duplex-1")
+            self.assertEqual(brains[4]["id"], "elevenlabs:claude-opus-5-5")
+            self.assertEqual(brains[4]["label"], "Claude Opus 5.5")
             only = companion_brains(dataclasses.replace(Config.load(), elevenlabs_api_key="", realtime_provider="xai"), [])
             self.assertEqual([(brain["provider"], brain["vision"]) for brain in only], [("xai", False)])
             # A model asked for on the command line is offered even when ElevenLabs no longer lists it.

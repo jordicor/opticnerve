@@ -20,7 +20,7 @@ AI 모델은 이미 이미지를 보고 말로 대화할 수 있어요. 하지�
 
 같은 개발자가 만든 두 프로젝트가 Opticnerve를 엔진으로 써요. 도구 모음보다 완성된 제품을 원한다면 둘 중 하나로 시작하세요.
 
-- **Jibwing**: DJI Osmo Pocket 3로 나를 촬영하는 동안, 이어폰 속 AI가 카메라로 구도를 잡고, 녹화하고, 추적해요. Android 앱과 직접 운영하는 서버로 이루어져 있어요.
+- [**Jibwing**](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators): DJI Osmo Pocket 3로 나를 촬영하는 동안, 이어폰 속 AI가 카메라로 구도를 잡고, 녹화하고, 추적해요. Android 앱과 직접 운영하는 서버로 이루어져 있어요.
 - [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): 팬·틸트 Tapo 카메라 안에 사는 집의 친구이자 지킴이예요. 부르는 사람 쪽으로 돌아보고, 이야기하고, 놀고, 집을 지켜보고, 함께 사는 사람들이 원하면 그 사람들을 알아 가요.
 
 둘 다 이 엔진 위에 얹은 작은 패키지로, 각자의 프로필, 문서, 앱을 가지고 있어요. [서로 어떻게 맞물리는지](docs/product-architecture.md)(영어).
@@ -44,11 +44,11 @@ flowchart LR
 
 ### 들어요
 
-카메라 마이크, 내 컴퓨터의 마이크, 또는 파일. 음성을 텍스트로 바꾸는 일은 내 컴퓨터의 Whisper(CPU 또는 NVIDIA GPU), 내 네트워크의 서버, 또는 ElevenLabs, OpenAI, Deepgram이 해요. 계속 이어지는 받아쓰기, 웨이크 워드, 음성 감지로 누군가 자기에게 말을 거는지 알아차려요.
+카메라 마이크, 내 컴퓨터의 마이크, 또는 파일. 음성을 텍스트로 바꾸는 일은 내 컴퓨터의 Whisper(CPU 또는 NVIDIA GPU), 내 네트워크의 서버, 또는 ElevenLabs, OpenAI, Deepgram이 해요. 계속 이어지는 받아쓰기, 웨이크 워드, 음성 감지, 그리고 선택형 로컬 에코 제거·소음 정리(Windows RTX의 `aec-nvidia`)로 누군가 자기에게 말을 거는지 알아차려요.
 
 ### 말해요
 
-카메라 자체의 스피커로 말해요. API 키가 없어도 절차적으로 만든 생명체 소리와, 이름마다 다른 목소리로 내는 옹알이가 있어요. ElevenLabs를 쓰면 실제 말을 해요. 대화하려면 실시간 음성 모델(Gemini Live, OpenAI Realtime, GPT-Live, xAI, ElevenLabs Agents)을 연결하세요. 1초쯤 만에 대답하고, 말하는 도중에 내가 끼어들 수도 있어요. 긴 대화는 제공업체마다 있는 세션 한도를 넘어서도 이어져요. 페르소나와 기본 대사는 영어와 스페인어로 되어 있어요.
+카메라 자체의 스피커로 말해요. API 키가 없어도 절차적으로 만든 생명체 소리와, 이름마다 다른 목소리로 내는 옹알이가 있어요. ElevenLabs를 쓰면 실제 말을 해요. 대화하려면 실시간 음성 모델(Gemini Live, OpenAI Realtime, GPT-Live, xAI, ElevenLabs Agents)을 연결하세요. 1초쯤 만에 대답하고, 말하는 도중에 내가 끼어들 수도 있으며, 턴 방식 모델, 연속 전이중 대화, 대화 중 선택형 선제 시각 관찰까지 지원해요. 긴 대화는 제공업체마다 있는 세션 한도를 넘어서도 이어져요. 페르소나와 기본 대사는 영어와 스페인어로 되어 있어요.
 
 ### 움직여요
 
@@ -57,7 +57,7 @@ ONVIF로 팬과 틸트를 하고, 30개 가까운 제스처(끄덕이기, 고개
 ### 내가 고른 두뇌로 생각해요
 
 - **MCP로 연결하는 AI 에이전트:** Claude Code, Codex, Claude Desktop, Grok Build.
-- **실시간 음성:** Gemini Live, OpenAI Realtime과 GPT-Live, xAI, 그리고 Claude로도 돌릴 수 있는 ElevenLabs Agents.
+- **실시간 음성:** Gemini Live(빠른 턴, 선택형 추론을 지원하는 70개 이상 언어, 연속 듀플렉스, 선제 시각 관찰), OpenAI Realtime과 GPT-Live, xAI, 그리고 Claude로도 돌릴 수 있는 ElevenLabs Agents.
 - **내 ChatGPT 요금제:** Sign in with ChatGPT로 써요.
 - **로컬 모델:** Ollama에서 돌려요.
 

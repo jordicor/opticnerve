@@ -184,14 +184,24 @@ sharing on or off in your own words. Your setting carries over to the next conve
 in the same run. After `--idle-timeout` seconds without
 talking (default 20) it says bye and is a pet again, ready for the next voice.
 
-For optional visual observations during a conversation, use
-`live --provider gemini --model gemini-4-live --proactive-vision`. Gemini can comment
-on meaningful changes from up to one camera image per second, using the existing
-speaker. Image sharing off pauses observations. Quiet observation sessions remain
-open until stopped or their session/daily budget is reached, so usage can be higher.
-This does not enable guardian mode or games, and cannot be combined with `--mute` or
-`--discreet`. The fast Gemini 4 path is implemented and tested with simulated devices;
-its real camera/audio performance is still awaiting an attended trial.
+Gemini uses the configured model or `gemini-4-live` by default. Try
+`live --provider gemini --model gemini-live-1` for voice turns in over 70 languages.
+Choose `--model gemini-live-duplex-1` for continuous conversation optimized for English.
+The [Pocket 3 USB body](pocket3.md) uses its microphone and a separate Tapo speaker.
+Changing the voice model does not add the [Wi-Fi companion's recording controls](companion.md)
+to USB webcam mode.
+
+With any of these three models, add `--proactive-vision` to allow brief observations
+from up to one current-camera image per second during the conversation. Duplex can
+keep observing while it speaks. Turning off image sharing pauses observations.
+Quiet observation sessions remain open until stopped or their session or daily
+budget is reached, so usage can be higher. This does not enable Guardian or games
+and cannot be combined with `--mute` or `--discreet`.
+
+Check actual camera state before relying on a spoken answer. Duplex skipped the
+requested action in three synthetic camera trials. Initial image delivery worked,
+but an opening greeting and a camera tool result followed by its image remain
+unverified with the provider. The new voices still need attended acoustic tests.
 
 - Room audio goes to the provider only during a conversation, which opens on a voice heard
   locally. Spending guards: `OPTICNERVE_REALTIME_MAX_MINUTES` per conversation and
@@ -427,8 +437,9 @@ speaker and microphone first with `realtime --local-audio`, and run `probe-echo`
 with the camera so it knows how loud its own echo is.
 
 For Gemini on Windows with an NVIDIA RTX GPU, optional microphone processing uses
-WebRTC AEC3 to remove the speaker echo, NVIDIA to reduce background noise, and local
-speech detection to interrupt playback without waiting for transcription:
+WebRTC AEC3 to reduce speaker echo and NVIDIA to suppress background noise.
+Local speech detection opens conversations and, on turn-based models, can
+interrupt playback without waiting for transcription:
 
 ```bash
 uv sync --inexact --extra realtime --extra audio-processing
@@ -444,9 +455,15 @@ it for one run. AEC uses the actual outgoing audio, including volume changes and
 mixed sounds; it needs no chirp calibration. Missing dependencies or an unsupported
 provider fail explicitly. The SDK path can be set with `NVIDIA_AFX_SDK`; otherwise
 the standard Windows installation directory is used. Processing stays local, and
-speech plus a one-second preroll reaches Gemini during a conversation. The setting
+Gemini Live turn-based models receive speech with a one-second preroll. The setting
 does not start a background service or enable recording. Other devices and CPU-only
 filters have not been validated with this mode.
+
+Gemini Live Duplex 1 uses the same local opening checks. During a conversation
+it receives continuous microphone audio, including while it speaks, and decides when
+to yield. Both commands reject `--no-barge-in` with this model. With audio processing
+off, use headphones or other acoustic isolation to keep speaker audio out of the
+microphone. The half-duplex gate used by other models cannot cancel echo.
 
 Details: [docs/brains.md](brains.md). Listening, speech-to-text and wake words:
 [docs/hearing.md](hearing.md).
@@ -502,6 +519,13 @@ try the PIN. Whoever is in the room hears a PIN said aloud, and so does the voic
 nothing else keeps it (the lines that said a PIN, right or wrong, are left out of the place's memory,
 the log and a conversation that moves to another camera). Three wrong tries in a row pause it for 15
 minutes; six lock it until `pin unlock`. `pin status` shows its state, `pin clear --yes` removes it.
+
+Duplex checks a spoken PIN against a fresh local transcription. Without local speech
+recognition, use the keypad where available. Captions can arrive late or in pieces.
+If the bridge cannot identify every part of a spoken answer, it may omit later lines
+with numbers or words such as “one,” “un” or “una” from logs, memory and camera
+handoffs for the rest of that conversation.
+
 Each camera keeps its own
 house (map, diary, panorama), in `cameras/NAME/`; its `room` (default: the profile name) is how
 the place's other cameras name it; its `place` (default: the profile name) keeps the

@@ -184,7 +184,7 @@ class Attention:
             raise ValueError("An attention check needs faces, a transcriber for the name, or both")
         self._watch = watch
         self._name = name
-        self._transcribe = transcribe
+        self.transcribe = transcribe
 
     def looking(self) -> bool:
         if self._watch is None:
@@ -193,15 +193,15 @@ class Attention:
         return sighting is not None and any(face.frontal for face in sighting.faces)
 
     def name_in(self, pcm: bytes, rate: int) -> Optional[bool]:
-        if self._transcribe is None:
+        if self.transcribe is None:
             return None
-        return name_mentioned(self._transcribe(pcm, rate), self._name)
+        return name_mentioned(self.transcribe(pcm, rate), self._name)
 
     def starts_with_name(self, pcm: bytes, rate: int) -> bool:
         """Recording commands require the configured name as the first spoken words."""
-        if self._transcribe is None:
+        if self.transcribe is None:
             raise ConfigError("Recording commands require local name recognition")
-        return after_initial_name(self._transcribe(pcm, rate), self._name) is not None
+        return after_initial_name(self.transcribe(pcm, rate), self._name) is not None
 
 
 def local_transcriber(config: Config, language: Optional[str]) -> Optional[Transcribe]:

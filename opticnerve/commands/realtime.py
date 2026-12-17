@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ..config import REALTIME_PROVIDERS, REALTIME_TRANSPORTS, Config
+from ..errors import ConfigError
 from ..launcher import cli_name
 from ..proc import print_json
 from .common import add_audio_source_arg, add_speaker_stream_arg, add_video_source_arg, command
@@ -19,21 +20,31 @@ DEFAULT_IDLE_TIMEOUT_SECONDS = 60.0
 MIC_CHUNK_MS = 20
 
 
+def check_barge_in(provider: Any, no_barge_in: bool) -> None:
+    if no_barge_in and getattr(provider, "continuous", False):
+        raise ConfigError("--no-barge-in is unavailable for Gemini Live Duplex 1 because the model controls interruptions")
+
+
 def add_proactive_vision_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--proactive-vision",
         action="store_true",
-        help="Opt in to Gemini 4 Live visual observations during conversations: send up to one camera image per "
-        "second while image sharing is on and allow useful unprompted comments. Uses more AI data. Quiet time "
+        help="Opt in to visual observations with Gemini Live 1, Gemini Live Duplex 1, or Gemini 4 Live. Send up to one camera "
+        "image per second while image sharing is on and allow useful unprompted comments. Uses more AI data. Quiet time "
         "does not end an active observation session; session and daily limits still apply.",
     )
 
 
-def add_audio_processing_arg(parser: argparse.ArgumentParser) -> None:
+def add_audio_processing_args(parser: argparse.ArgumentParser) -> None:
     from ..realtime.processing import MODES
 
     parser.add_argument(
         "--audio-processing", choices=MODES, help="Override this camera's saved audio-processing mode for this run."
+    )
+    parser.add_argument(
+        "--no-barge-in",
+        action="store_true",
+        help="Prevent interruptions while the pet speaks. Unavailable with Gemini Live Duplex 1.",
     )
 
 
@@ -71,6 +82,8 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
     from ..realtime.tools import LANGUAGE_NAMES
 
     transport = args.transport or config.realtime_transport
+    if not config.share_images and (args.vision != "off" or args.proactive_vision):
+        raise ConfigError("The owner turned image sharing off. Use --vision off without --proactive-vision.")
     # Checked again by the session; here it fails before any device is opened.
     budget.require_budget(config.realtime_daily_minutes, budget.today())
     provider = create_provider(
@@ -84,6 +97,7 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
         standby_seconds=config.realtime_standby_seconds,
         wake_threshold=config.realtime_wake_threshold,
     )
+    check_barge_in(provider, args.no_barge_in)
     if args.proactive_vision:
         from ..pet.senses import require_vision
 
@@ -93,7 +107,7 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
         require_websockets_connect()
     mode = processing_mode(config.camera_profile, args.audio_processing)
     echo = None if args.local_audio or mode != "off" else load_echo_calibration(config.camera_profile)
-    if not args.local_audio and mode == "off" and echo is None:
+    if not args.local_audio and mode == "off" and echo is None and not getattr(provider, "continuous", False):
         print(f"[realtime] no echo calibration yet: run '{cli_name()} probe-echo' on site to tune barge-in", file=sys.stderr)
     audio_source = args.audio_source or (default_local_mic(config) if args.local_audio else None)
     max_minutes = args.max_minutes if args.max_minutes is not None else config.realtime_max_minutes
@@ -234,7 +248,7 @@ def register(sub: Any) -> None:
     )
     add_proactive_vision_arg(realtime_p)
     add_audio_source_arg(realtime_p)
-    add_audio_processing_arg(realtime_p)
+    add_audio_processing_args(realtime_p)
     add_video_source_arg(realtime_p)
     add_speaker_stream_arg(realtime_p)
     realtime_p.add_argument(
@@ -251,7 +265,6 @@ def register(sub: Any) -> None:
         action="store_true",
         help="Record the body actions the model asks for instead of moving (memory stays read-only); audio is real.",
     )
-    realtime_p.add_argument("--no-barge-in", action="store_true", help="Never cut the pet's voice when someone talks over it.")
 
     latency_p = command(
         sub,

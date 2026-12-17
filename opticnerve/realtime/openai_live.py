@@ -47,15 +47,13 @@ import json
 import logging
 import math
 import time
-from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
-from ..body import pcm16_rms
 from ..config import Config
 from ..errors import ConfigError
 from . import RealtimeEvent, ToolSpec, require_api_key
-from .audio import alaw_decode, alaw_encode
+from .audio import SpeechGate, alaw_decode, alaw_encode
 from .continuity import live_history
 from .openai_compat import _error_text, _usage, function_tool
 from .transport import WebSocketAdapter
@@ -72,15 +70,6 @@ OPENING_AUDIO_SECONDS = 3.0
 # Transcript times are on the audio timeline, independent of packet delivery and the pet's spoken replies.
 UTTERANCE_PAUSE_MS = 2000
 DELEGATION_MAX_SILENCE_MS = 6000
-
-# SpeechGate: the stream's silence sits at RMS 8..30 of 32768 and the voice above 300 (measured
-# 2026-11-19), so a stretch opens on a clear voice frame, keeps going while frames stay above the
-# breath level and ends after SPEECH_HANGOVER_MS without them; a short pre-roll keeps soft onsets.
-GATE_FRAME_MS = 20
-SPEECH_START_RMS = 0.009
-SPEECH_KEEP_RMS = 0.002
-SPEECH_HANGOVER_MS = 500
-SPEECH_PREROLL_MS = 160
 
 VOICE_POLICY = """How this conversation works: you only speak and listen. A backend does everything else for \
 you (it looks with the camera, turns the head, searches, remembers, ends the conversation) and tells you the \
@@ -116,52 +105,6 @@ class TimedUtterance:
     start_ms: int
     end_ms: int
     text: str
-
-
-class SpeechGate:
-    """Cuts the live model's continuous output (voice and silence alike) into spoken stretches.
-
-    feed() returns ("speech", turn, pcm) pieces to play and ("end", turn, b"") once a stretch is
-    over; silence between stretches is dropped, so the half duplex hears the pet only while it speaks.
-    """
-
-    def __init__(self, rate: int):
-        self.rate = rate
-        self._frame_bytes = rate * GATE_FRAME_MS // 1000 * 2
-        self._rest = b""
-        self._preroll: Deque[bytes] = deque(maxlen=SPEECH_PREROLL_MS // GATE_FRAME_MS)
-        self._count = 0
-        self._quiet_ms = 0
-        self.turn = ""
-
-    def feed(self, pcm: bytes) -> List[Tuple[str, str, bytes]]:
-        data = self._rest + pcm
-        whole = len(data) - len(data) % self._frame_bytes
-        self._rest = data[whole:]
-        pieces: List[Tuple[str, str, bytes]] = []
-        speech = bytearray()
-        for start in range(0, whole, self._frame_bytes):
-            frame = data[start : start + self._frame_bytes]
-            level = pcm16_rms(frame)
-            if not self.turn:
-                if level < SPEECH_START_RMS:
-                    self._preroll.append(frame)
-                    continue
-                self._count += 1
-                self.turn = f"speech-{self._count}"
-                self._quiet_ms = 0
-                speech.extend(b"".join(self._preroll))
-                self._preroll.clear()
-            speech.extend(frame)
-            self._quiet_ms = 0 if level >= SPEECH_KEEP_RMS else self._quiet_ms + GATE_FRAME_MS
-            if self._quiet_ms >= SPEECH_HANGOVER_MS:
-                pieces.append(("speech", self.turn, bytes(speech)))
-                pieces.append(("end", self.turn, b""))
-                speech = bytearray()
-                self.turn = ""
-        if speech:
-            pieces.append(("speech", self.turn, bytes(speech)))
-        return pieces
 
 
 def live_audio_format(telephone: bool) -> Dict[str, Any]:

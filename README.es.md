@@ -20,7 +20,7 @@ Funciona en tu ordenador como herramienta de línea de comandos y como servidor 
 
 Dos proyectos del mismo autor usan Opticnerve como motor. Si prefieres un producto terminado a un kit de herramientas, empieza por uno de ellos:
 
-- **Jibwing**: grábate con una DJI Osmo Pocket 3 mientras una IA en tus auriculares encuadra, graba y hace seguimiento con la cámara. Una app de Android más un servidor que montas tú.
+- [**Jibwing**](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators): grábate con una DJI Osmo Pocket 3 mientras una IA en tus auriculares encuadra, graba y hace seguimiento con la cámara. Una app de Android más un servidor que montas tú.
 - [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): un compañero y guardián para casa dentro de una cámara motorizada Tapo. Se gira hacia quien lo llama, conversa, juega, cuida de la casa y llega a conocer a su gente, si esa gente quiere.
 
 Cada uno es un paquete pequeño sobre este motor, con su propio perfil, documentación y app. [Cómo encajan](docs/product-architecture.md) (en inglés).
@@ -44,11 +44,11 @@ La cámara es el cuerpo y el modelo de IA es el cerebro. Opticnerve convierte lo
 
 ### Oye
 
-El micrófono de la cámara, un micrófono de tu ordenador o un archivo. La voz se pasa a texto en tu ordenador con Whisper (CPU o GPU NVIDIA), en un servidor de tu red, o con ElevenLabs, OpenAI o Deepgram. Una transcripción continua, palabras de activación y la detección de voz le indican cuándo alguien le está hablando.
+El micrófono de la cámara, un micrófono de tu ordenador o un archivo. La voz se pasa a texto en tu ordenador con Whisper (CPU o GPU NVIDIA), en un servidor de tu red, o con ElevenLabs, OpenAI o Deepgram. Una transcripción continua, palabras de activación, la detección de voz y la cancelación de eco y limpieza de ruido locales opcionales (`aec-nvidia` en Windows con RTX) le indican cuándo alguien le está hablando.
 
 ### Habla
 
-Por el propio altavoz de la cámara. Sin ninguna clave de API tiene sonidos de criatura procedurales y un balbuceo con una voz única para su nombre. ElevenLabs añade palabras habladas. Para conversar, conecta un modelo de voz en tiempo real (Gemini Live, OpenAI Realtime, GPT-Live, xAI o ElevenLabs Agents): contesta en un segundo más o menos y puedes interrumpirlo. Las conversaciones largas siguen más allá del límite de sesión de cada proveedor. Las personalidades y las frases de serie están en inglés y en español.
+Por el propio altavoz de la cámara. Sin ninguna clave de API tiene sonidos de criatura procedurales y un balbuceo con una voz única para su nombre. ElevenLabs añade palabras habladas. Para conversar, conecta un modelo de voz en tiempo real (Gemini Live, OpenAI Realtime, GPT-Live, xAI o ElevenLabs Agents): contesta en un segundo más o menos y puedes interrumpirlo, con modelos por turnos, conversación continua dúplex y observaciones visuales proactivas opcionales durante la charla. Las conversaciones largas siguen más allá del límite de sesión de cada proveedor. Las personalidades y las frases de serie están en inglés y en español.
 
 ### Se mueve
 
@@ -57,7 +57,7 @@ Giro e inclinación por ONVIF, con casi 30 gestos (asentir, negar, reírse, asom
 ### Piensa con el cerebro que elijas
 
 - **Agentes de IA por MCP:** Claude Code, Codex, Claude Desktop y Grok Build.
-- **Voz en tiempo real:** Gemini Live, OpenAI Realtime y GPT-Live, xAI, y ElevenLabs Agents, que puede funcionar con Claude.
+- **Voz en tiempo real:** Gemini Live (turnos rápidos, más de 70 idiomas con razonamiento opcional, dúplex continuo y visión proactiva), OpenAI Realtime y GPT-Live, xAI, y ElevenLabs Agents, que puede funcionar con Claude.
 - **Tu plan de ChatGPT,** con Sign in with ChatGPT.
 - **Modelos locales** en Ollama.
 

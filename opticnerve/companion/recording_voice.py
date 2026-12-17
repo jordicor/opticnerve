@@ -76,6 +76,11 @@ class RecordingPhrase:
             self.ready = True
         return None
 
+    def observe_pause(self, pcm: bytes, rms: float) -> None:
+        """Track quiet after a challenge without admitting or retaining REC narration."""
+        self._observe(pcm, rms)
+        self.ready = self.ended
+
     @property
     def ended(self) -> bool:
         return self.quiet_samples >= self.pause_seconds * self.rate or self.admitted_samples >= self.max_seconds * self.rate

@@ -20,7 +20,7 @@ AI モデルは、もう画像を見て、声で会話できます。でも、�
 
 同じ作者の 2 つのプロジェクトが、Opticnerve をエンジンとして使っています。ツールキットより完成した製品がほしいなら、どちらかから始めてください。
 
-- **Jibwing**: DJI Osmo Pocket 3 で自分を撮影しているあいだ、イヤホンの中の AI がカメラでフレーミング、録画、追尾をします。Android アプリと、自分で動かすサーバーでできています。
+- [**Jibwing**](https://github.com/jordicor/jibwing-ai-cameraman-for-solo-creators): DJI Osmo Pocket 3 で自分を撮影しているあいだ、イヤホンの中の AI がカメラでフレーミング、録画、追尾をします。Android アプリと、自分で動かすサーバーでできています。
 - [**MyCamIsAlive**](https://github.com/jordicor/mycamisalive): パン・チルトの Tapo カメラに宿る、家の仲間で見張り番です。呼んだ人のほうを向き、おしゃべりし、遊び、家を見守り、一緒に暮らす人たちが望めば、その人たちのことを知っていきます。
 
 どちらもこのエンジンの上に乗った小さなパッケージで、それぞれ独自のプロファイル、ドキュメント、アプリを持っています。[どう組み合わさっているか](docs/product-architecture.md)（英語）。
@@ -44,11 +44,11 @@ flowchart LR
 
 ### 聞く
 
-カメラのマイク、コンピューターのマイク、またはファイル。音声のテキスト化は、あなたのコンピューター上の Whisper（CPU または NVIDIA GPU）、ネットワーク内のサーバー、または ElevenLabs、OpenAI、Deepgram で行います。連続した文字起こし、ウェイクワード、音声検出によって、誰かが話しかけているときがわかります。
+カメラのマイク、コンピューターのマイク、またはファイル。音声のテキスト化は、あなたのコンピューター上の Whisper（CPU または NVIDIA GPU）、ネットワーク内のサーバー、または ElevenLabs、OpenAI、Deepgram で行います。連続した文字起こし、ウェイクワード、音声検出、さらに任意で使えるローカルのエコーキャンセルとノイズ除去（Windows RTX の `aec-nvidia`）によって、誰かが話しかけているときがわかります。
 
 ### 話す
 
-カメラ自身のスピーカーから話します。API キーがなくても、プロシージャルに作る生き物の音と、名前ごとに違う声でしゃべる、言葉にならないおしゃべり（babble）があります。ElevenLabs を使えば言葉を話します。会話をするなら、リアルタイム音声モデル（Gemini Live、OpenAI Realtime、GPT-Live、xAI、ElevenLabs Agents）をつなぎます。1 秒ほどで答え、話の途中でこちらから割り込むこともできます。長い会話は、各プロバイダーのセッション上限を超えても続きます。ペルソナと組み込みのセリフは英語とスペイン語です。
+カメラ自身のスピーカーから話します。API キーがなくても、プロシージャルに作る生き物の音と、名前ごとに違う声でしゃべる、言葉にならないおしゃべり（babble）があります。ElevenLabs を使えば言葉を話します。会話をするなら、リアルタイム音声モデル（Gemini Live、OpenAI Realtime、GPT-Live、xAI、ElevenLabs Agents）をつなぎます。1 秒ほどで答え、話の途中でこちらから割り込むこともでき、ターン制モデル、連続した全二重会話、会話中の任意のプロアクティブな視覚観察にも対応します。長い会話は、各プロバイダーのセッション上限を超えても続きます。ペルソナと組み込みのセリフは英語とスペイン語です。
 
 ### 動く
 
@@ -57,7 +57,7 @@ ONVIF でパンとチルトをし、30 近くのジェスチャー（うなず�
 ### 好きな脳で考える
 
 - **MCP でつなぐ AI エージェント:** Claude Code、Codex、Claude Desktop、Grok Build。
-- **リアルタイム音声:** Gemini Live、OpenAI Realtime と GPT-Live、xAI、そして Claude でも動かせる ElevenLabs Agents。
+- **リアルタイム音声:** Gemini Live（高速なターン制、任意推論つきの 70 以上の言語、連続デュプレックス、プロアクティブビジョン）、OpenAI Realtime と GPT-Live、xAI、そして Claude でも動かせる ElevenLabs Agents。
 - **あなたの ChatGPT プラン:** Sign in with ChatGPT で使います。
 - **ローカルモデル:** Ollama で動かします。
 

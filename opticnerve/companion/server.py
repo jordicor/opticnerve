@@ -12,6 +12,7 @@ import ssl
 import time
 import wave
 from contextlib import AsyncExitStack, suppress
+from dataclasses import replace
 from http import HTTPStatus
 from importlib.resources import files
 from pathlib import Path
@@ -25,6 +26,7 @@ from ..launcher import cli_name
 from ..live import VOICE_VOLUME_FILE, VoiceVolume
 from ..paths import camera_runtime_file
 from ..realtime import VisionState, create_provider
+from ..realtime.gemini import DEFAULT_GEMINI_MODEL, GEMINI_LIVE_1, GEMINI_LIVE_DUPLEX_1, PROACTIVE_VIDEO_MODELS
 from ..realtime.session import RealtimeSession
 from ..security import mask_secret
 from ..spoken_languages import AUTO, LANGUAGES, configured
@@ -145,7 +147,6 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
     Agent), then for an agent its vendor (Claude, GPT...) and model. The configured one comes first (the phone's
     default), then the live voices whose keys exist, then ``agent_llms`` (elevenlabs.agent_llms)."""
     from ..realtime.elevenlabs import DEFAULT_LLM, llm_label, llm_vendor
-    from ..realtime.gemini import DEFAULT_GEMINI_MODEL
     from ..realtime.openai_live import DEFAULT_LIVE_MODEL
 
     brains: list[dict] = []
@@ -155,6 +156,16 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
             family, vendor, choice, label = "ElevenLabs Agent", llm_vendor(model), llm_label(model, False), llm_label(model)
         else:
             family, vendor, choice, label = PROVIDER_LABELS[provider], "", model, PROVIDER_LABELS[provider]
+        detail = family if provider == "elevenlabs" else model
+        if provider == "gemini" and model == DEFAULT_GEMINI_MODEL:
+            label, detail = "Gemini 4 Live", "Fast voice turns"
+            choice = f"{label} (fast turns)"
+        elif provider == "gemini" and model == GEMINI_LIVE_1:
+            label, detail = "Gemini Live 1", "Voice turns in 70+ languages"
+            choice = f"{label} (70+ languages)"
+        elif provider == "gemini" and model == GEMINI_LIVE_DUPLEX_1:
+            label, detail = "Gemini Live Duplex 1", "Continuous voice, optimized for English. May skip camera actions."
+            choice = f"{label} (continuous, best in English)"
         brain = {
             "id": f"{provider}:{model}",
             "provider": provider,
@@ -163,9 +174,9 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
             "vendor": vendor,
             "choice": choice,
             "label": label,
-            "detail": family if provider == "elevenlabs" else model,
+            "detail": detail,
             "vision": vision,
-            "proactive_video": provider == "gemini" and model == DEFAULT_GEMINI_MODEL,
+            "proactive_video": provider == "gemini" and model in (*PROACTIVE_VIDEO_MODELS, GEMINI_LIVE_DUPLEX_1),
         }
         if brain["id"] not in {known["id"] for known in brains}:
             brains.append(brain)
@@ -181,6 +192,8 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
     )
     if config.gemini_api_key:
         add("gemini", DEFAULT_GEMINI_MODEL, True)
+        add("gemini", GEMINI_LIVE_1, True)
+        add("gemini", GEMINI_LIVE_DUPLEX_1, True)
     if config.openai_api_key:
         add("openai-live", DEFAULT_LIVE_MODEL, True)
     for llm in agent_llms:
@@ -247,8 +260,16 @@ class CompanionServer:
 
     def _provider(self, vision, brain, language):
         """``language``: AUTO or a spoken_languages code, the language the conversation is held in."""
+        config = self.config
+        # Thinking belongs to the configured model. A different Gemini choice uses its own default.
+        if (
+            config.realtime_thinking
+            and brain["provider"] == "gemini"
+            and (config.realtime_provider != "gemini" or brain["model"] != (config.realtime_model or DEFAULT_GEMINI_MODEL))
+        ):
+            config = replace(config, realtime_thinking="")
         provider = create_provider(
-            self.config,
+            config,
             brain["provider"],
             model=brain["model"],
             # The configured voice belongs to the configured provider; another one speaks with its default.
@@ -498,7 +519,9 @@ class CompanionServer:
                     if coaching and (
                         role != "gateway" or vision != "on-demand" or not start_options["brain"].get("proactive_video", False)
                     ):
-                        raise ValueError("Pocket visual coaching needs the Android gateway, image sharing, and Gemini 4 Live")
+                        raise ValueError(
+                            "Pocket visual coaching needs the Android gateway, image sharing, and a compatible model"
+                        )
                     start_options["pocket_coaching"] = coaching
                     start_options["command_policy"] = (
                         VoiceCommandPolicy.read(message.get("command_policy")) if role == "gateway" else VoiceCommandPolicy()

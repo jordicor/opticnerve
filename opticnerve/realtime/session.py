@@ -39,7 +39,7 @@ import time
 import uuid
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from functools import partial
 from typing import Any, Awaitable, Callable, ContextManager, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -75,6 +75,7 @@ from .tools import (
     WEB_SEARCH_GUIDANCE,
     MoveSounds,
     Picture,
+    PinNeeded,
     Searcher,
     Seeker,
     ToolOutcome,
@@ -162,6 +163,57 @@ TRANSCRIPT_WAIT_SECONDS = 2.0
 PIN_FREE_TOOLS = ("remember", "web_search")
 
 MicItem = Optional[Tuple[float, bytes, float]]
+
+
+class _SpokenReply:
+    """One pending challenge. Only a new, locally admitted phrase can answer it."""
+
+    def __init__(self, identity: str, delivered: float, rate: int):
+        self.identity = identity
+        self.delivered = delivered
+        self.phrase = RecordingPhrase(rate)
+        self.turn = -1
+        self.pcm: list[bytes] = []
+        self.done = asyncio.Event()
+
+    def feed(self, chunk: bytes, rms: float) -> bool:
+        """Return true only on a new onset after a pause. Keep a single bounded answer."""
+        phrase = self.phrase
+        if self.pcm and not self.done.is_set():
+            phrase.continue_input(chunk, rms)
+            self.pcm.append(chunk)
+            return False
+        starting = not phrase.prefix
+        prefix = phrase.feed(chunk, rms)
+        started = starting and bool(prefix or phrase.prefix)
+        if started:
+            self.pcm = []
+            self.done.clear()
+        if prefix:
+            self.pcm = prefix
+        return started
+
+    def finish_if_quiet(self) -> None:
+        if self.pcm and not self.done.is_set() and self.phrase.ended:
+            quiet = self.phrase.quiet_samples >= self.phrase.pause_seconds * self.phrase.rate
+            if not quiet:
+                self.pcm = []  # A time-limited fragment cannot confirm a command.
+            self.done.set()
+            self._reset_phrase(quiet)
+
+    def discard_partial(self) -> None:
+        """Do not splice a free answer across a recording boundary."""
+        if self.turn >= 0 and not self.done.is_set():
+            self.turn = -1
+            self.pcm.clear()
+            self.done.set()
+            self._reset_phrase(False)
+
+    def _reset_phrase(self, ready: bool) -> None:
+        floor = self.phrase.sense.floor
+        self.phrase = RecordingPhrase(self.phrase.rate)
+        self.phrase.sense.floor = floor
+        self.phrase.ready = ready
 
 
 def asking_line(transcript: Sequence[Tuple[str, str, str]], at: int, pending: bool) -> Optional[int]:
@@ -460,6 +512,7 @@ class RealtimeSession:
             require_proactive_video(provider)
         self.proactive_vision = proactive_vision
         self._visual_reply_pending = False
+        self._interaction_active = False
         if proactive_vision:
             provider.proactive_video = True
         if not math.isfinite(max_minutes) or not max_minutes > 0:
@@ -486,13 +539,17 @@ class RealtimeSession:
         self._record_result_generation = None
         if recording is not None and (gate != "voice" or attention is None or recording_standby is None or next_provider is None):
             raise ConfigError("Recording standby needs a local voice gate, a standby notification, and a new voice provider")
+        self._continuous = getattr(provider, "continuous", False)
+        if self._continuous and not barge_in:
+            raise ConfigError("--no-barge-in is unavailable for Gemini Live Duplex 1 because the model controls interruptions")
         if companion is not None:
-            companion.notify = self._companion_note
+            companion.notify = None if self._continuous else self._companion_note
         self.provider = provider
         self._provider_lock = asyncio.Lock()
         self._provider_ready = asyncio.Event()
         self._provider_ready.set()
         self._provider_drained = asyncio.Event()
+        self._rotation: asyncio.Task[None] | None = None
         self._renewing = False
         self._provider_connected = False
         self._provider_closed = False
@@ -552,6 +609,9 @@ class RealtimeSession:
         self.pins_tried: List[str] = []
         self._pin_turn: Optional[int] = None
         self._pin_answer_at: Optional[int] = None
+        self._pin_waiting_for_voice = False
+        self._unverified_pin = False
+        self._unidentified_pin_turn: int | None = None
         self._pin_set = False
         self._on_tool = on_tool
         self._hold_gaze = hold_gaze
@@ -603,7 +663,9 @@ class RealtimeSession:
         if echo_cancelled and (echo is not None or local_activity):
             raise ConfigError("An echo-cancelled microphone needs no echo calibration or local speech activity")
         self._echo_cancelled = echo_cancelled
+        self._local_activity = local_activity
         self._speech_activity = None
+        self._local_speech = None
         self._barge_in_enabled = barge_in
         self._speech_preroll: Deque[bytes] = deque(maxlen=50)
         self._mic_queue_max_age = 0.0
@@ -612,9 +674,13 @@ class RealtimeSession:
 
             if provider.name != "gemini" or mic.sample_rate != 16000:
                 raise ConfigError("Local speech activity currently requires Gemini and a 16 kHz microphone")
-            self._speech_activity = SpeechActivity(mic.sample_rate)
-            provider.manual_activity = True
-            provider.activity_interrupts = barge_in
+            # Duplex uses the same local opening gate, then listens continuously.
+            if self._continuous:
+                self._local_speech = SpeechActivity(mic.sample_rate)
+            else:
+                self._speech_activity = SpeechActivity(mic.sample_rate)
+                provider.manual_activity = True
+                provider.activity_interrupts = barge_in
         self._vad = EnergyVad(noise_rms=echo.noise_rms if echo else None)
         self._echo_window = echo.latency_seconds + ECHO_WINDOW_MARGIN_SECONDS if echo else DEFAULT_ECHO_WINDOW_SECONDS
         self._motion_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="tapo-realtime-motion")
@@ -656,10 +722,17 @@ class RealtimeSession:
         self._runner.take_picture_slot = self._take_picture_slot
         self._tool_specs: Dict[str, Any] = {}
         self._transcripts: Dict[str, str] = {"user": "", "assistant": ""}
+        self._captions: dict[str, tuple[str, str]] = {}
+        self._reply: _SpokenReply | None = None
+        self._local_turn = 0
+        self._delegated_source: tuple[RealtimeProvider, int] | None = None
+        self._quiet_ms = 0.0
         # Held while words being transcribed become a line, so said() (another camera's thread) never reads
         # them twice, as words and as that line.
         self._lines_lock = threading.Lock()
         self._speech_turn = 0
+        self._audio_speech_turn: Optional[int] = None
+        self._skipped_speech_turn: Optional[int] = None
         self._speech_update = asyncio.Event()
         self._image_lock = asyncio.Lock()
         self._connected_at: Optional[float] = None
@@ -692,7 +765,10 @@ class RealtimeSession:
         """Let an open conversation announce a panel game and drain its voice before handing over."""
 
         def announce():
-            if self._provider_connected:
+            if self._continuous:
+                self._log(f"[realtime] handing over to the panel game: {game}. The game plays its own introduction.")
+                self.request_stop()
+            elif self._provider_connected:
                 self._tell_now(f"[Someone started {game} on the home panel. Tell them the game is starting now.]")
                 self._ending_since = self._clock()
             else:
@@ -790,12 +866,15 @@ class RealtimeSession:
                     self._finish("max_minutes")
                     break
                 self._standby_since = self._clock()
+                if self._reply is not None:
+                    self._reply.discard_partial()
                 self._audio_catchup = False
                 await self._recording_standby()
                 if self._ended.is_set():
                     break
                 self.provider = self._next_provider()
                 self._provider_closed = False
+                self._interaction_active = False
                 self._current_turn = ""
                 self._cancelled_turns.clear()
                 self._completed_calls.clear()
@@ -860,6 +939,9 @@ class RealtimeSession:
                 self._prior_history = history
                 if self._ended.is_set():
                     return  # stopped while it waited to see who is there: nothing connects
+            if self._continuous and not continuing and self._opening is not None:
+                household = self._opening_household if self.audience.only_household else ""
+                instructions += "\n\nSpeak first when this conversation opens. " + self._opening + household
             connecting = asyncio.create_task(self.provider.connect(instructions + "\n\n" + house, tools, history))
             await asyncio.gather(asyncio.shield(prepared), connecting)
         finally:
@@ -880,7 +962,12 @@ class RealtimeSession:
         self._log(f"[realtime] connected; limit {limit_minutes:.1f} min, idle timeout {self.idle_timeout:g} s")
         if self._recording_active() and self._record_phrase is None:
             preroll = []
-        if continuing:
+        if self._continuous:
+            self._fresh_voice_required = bool(continuing or history or self._carried_context)
+            self._fresh_voice_heard = False
+            if preroll and (self._record_phrase is not None or not self._awaiting_post_rec_speech):
+                self._start_voice(preroll)
+        elif continuing:
             # The local recognizer has already verified fresh microphone speech for a REC request.
             self._fresh_voice_required = self._record_phrase is None and self._awaiting_post_rec_speech
             self._fresh_voice_heard = not self._fresh_voice_required
@@ -890,18 +977,21 @@ class RealtimeSession:
             if self._speech_activity is not None:
                 await self._send_speech(chunk)
             else:
+                if self._local_speech is not None:
+                    self._local_speech.feed(chunk)
                 await self.provider.send_audio(chunk, self.mic.sample_rate)
         if self._record_phrase is not None:
             self._audio_catchup = True
-        if self._opening is not None:
+        if self._opening is not None and not continuing:
             self._log("[realtime] the pet opens the conversation itself")
             if not preroll:
                 self._drop_waiting_audio()
             # It sees whom it greets before its first words.
             await self._first_look()
             # Who it opens with now, not who was there when the mind asked: someone may have come or gone.
-            household = self._opening_household if self.audience.only_household else ""
-            await self.provider.send_text(self._opening + household)
+            if not self._continuous:
+                household = self._opening_household if self.audience.only_household else ""
+                await self.provider.send_text(self._opening + household)
         elif self.gate == "voice" and self.vision.mode == "on-demand" and not continuing and not self._recording_active():
             # Someone spoke: a first picture of who it is, while the model already listens. Called by
             # name without a face in view, it first turns to find them.
@@ -909,22 +999,55 @@ class RealtimeSession:
             self._start_background(self._first_look(find=find))
         await self._converse(limit_minutes * 60.0, remaining < self.remaining_minutes)
 
+    async def _resume_provider(self) -> None:
+        if self._continuous:
+            # A paused microphone write can hold _provider_lock. Resume independently of it.
+            self._provider_ready.clear()
+            paused = self._clock()
+        try:
+            await self.provider.resume()
+        finally:
+            if self._continuous:
+                # Exclude only the transport gap. Authorization and idle clocks keep running.
+                gap = self._clock() - paused
+                self._connected_at += gap
+                self._charged_until += gap
+                self._provider_ready.set()
+        self._audio_catchup = True
+        self.stats["resumed"] += 1
+
     async def _close_provider(self) -> None:
         if self._provider_closed:
             return
         self._provider_closed = True
         connected, self._provider_connected = self._provider_connected, False
+        final_usage = None
         try:
             self.stats["images_sent"] -= self.provider.discard_pending_images()
-            final_usage = await self.provider.close()
+            if self._rotation is not None:
+                try:
+                    await self._rotation
+                    self._rotation = None
+                except BaseException:
+                    # Release the transport without replacing the failed rotation's cause.
+                    with suppress(Exception):
+                        await self.provider.close()
+                    raise
+            if connected and self._continuous:
+                final_usage = await self.provider.close(rotate=self._resume_provider)
+            else:
+                final_usage = await self.provider.close()
             if connected:
                 # Providers may deliver final text and usage during close.
                 async for event in self.provider.events():
-                    if event.kind in ("transcript", "turn_complete", "usage"):
+                    if event.kind in ("transcript_start", "transcript", "transcript_stop", "turn_complete", "usage"):
                         await self._on_event(event)
-            if final_usage is not None:
-                self._final_usage(final_usage)
         finally:
+            # A failed close can still carry final counters. Do not drain a failed stream.
+            if final_usage is None:
+                final_usage = getattr(self.provider, "cumulative_usage", None)
+            if final_usage:
+                self._final_usage(final_usage)
             if self._connected_at is not None:
                 self._flush_transcripts()
                 self._checkpoint(self._clock())
@@ -946,7 +1069,7 @@ class RealtimeSession:
             "minutes_today": round(usage.minutes_used(self._day), 2) if self._day else 0.0,
             "daily_budget_minutes": self.daily_budget_minutes,
             "echo_calibrated": self.echo is not None,
-            "local_activity": self._speech_activity is not None,
+            "local_activity": self._local_activity,
             "mic_queue_max_age_seconds": round(self._mic_queue_max_age, 3),
             **self.stats,
             "audio_out_seconds": round(self.stats["audio_out_seconds"], 1),
@@ -984,17 +1107,75 @@ class RealtimeSession:
             return
         await self._send_picture(outcome.image, revision, outcome.image_context, await_reply=False)
 
-    async def _send_picture(self, image: bytes, revision: int, context: str = "", *, await_reply: bool = True) -> bool:
-        async with self._image_lock:
-            if not self.vision.allows(revision):
+    def _view_revision(self) -> int | None:
+        return self.companion.view_revision() if self.companion is not None else None
+
+    async def _check_frame(self, name: str, result: dict, revision: int, view: int | None) -> None:
+        if name in ("look_everywhere", "look_at_place"):
+            try:
+                await asyncio.to_thread(self._runner.require_other_camera_access, name)
+            except PinNeeded as exc:
+                # The previous authorization expired. Only a fresh request can open a new PIN challenge.
+                raise ConfigError("The owner's PIN changed. No picture was sent. Request a fresh look.") from exc
+        elif name == "camera_tracking_view":
+            self.companion.require_tracking_view(result["view_id"], result["target"])
+        if not self.vision.allows(revision) or view != self._view_revision():
+            raise ConfigError("The camera view changed during tool delivery. No image was sent.")
+
+    @staticmethod
+    def _missed_picture(name: str, outcome: ToolOutcome, error: str = "") -> ToolOutcome:
+        if name in VIEW_MOVES or name == "look_at":
+            field = "new_view" if name in VIEW_MOVES else "image"
+            return ToolOutcome({**outcome.result, field: "not seen: image sharing or the camera view changed during capture"})
+        return ToolOutcome({"ok": False, "error": error or "Image sharing or the camera view changed. No picture was sent."})
+
+    async def _send_picture(
+        self,
+        image: bytes,
+        revision: int,
+        context: str = "",
+        *,
+        await_reply: bool = True,
+        observation: int | None = None,
+        tool: tuple[str, dict] | None = None,
+    ) -> bool:
+        view = self._view_revision()
+
+        def allowed() -> bool:
+            if not self.vision.allows(revision) or view != self._view_revision():
                 return False
-            # The opening picture can arrive after the greeting finishes; it need not receive another reply.
-            # Requested tool images keep priority until their response completes.
-            if await_reply:
-                self._visual_reply_pending = True
-            await self.provider.send_image(image, context=context)
+            if observation is not None and (
+                not self._observation_ready()
+                or (self.companion is not None and self.companion.observation_revision() != observation)
+            ):
+                return False
+            return await_reply or not self._recording_active()
+
+        # Gemini paces frames. Both the wait and a Bidi source label can outlast permission or the start of REC.
+        image_slot = getattr(self.provider, "image_slot", None)
+        slot = image_slot() if image_slot is not None else nullcontext(self.provider.send_image)
+        async with slot as send:
+            if image_slot is not None and not self._continuous and context:
+                if not allowed():
+                    return False
+                await self.provider.send_context(context)
+            async with self._image_lock:
+                if image_slot is not None and tool is not None:
+                    await self._check_frame(*tool, revision, view)
+                if not allowed():
+                    return False
+                # Requested tool images keep priority until their response completes.
+                if await_reply:
+                    self._visual_reply_pending = True
+                if image_slot is not None:
+                    await send(image)
+                else:
+                    await send(image, context=context)
             self.stats["images_sent"] += 1
-            self._log(f"[realtime] picture sent to the model ({self.stats['images_sent']} in this conversation)")
+            if observation is not None:
+                self.stats["proactive_images_sent"] += 1
+            else:
+                self._log(f"[realtime] picture sent to the model ({self.stats['images_sent']} in this conversation)")
             return True
 
     def _recording_active(self) -> bool:
@@ -1014,10 +1195,10 @@ class RealtimeSession:
     def _observation_ready(self) -> bool:
         return (
             self._proactive_active()
+            and (self._continuous or (not self._interaction_active and not self.out.speaking()))
             and not self._tool_tasks
             and not self._visual_reply_pending
-            and not self.out.speaking()
-            and self._pin_answer_at is None
+            and (not self._pin_waiting_for_voice if self._continuous else self._pin_answer_at is None)
             and not (self._pin_pad is not None and self._pin_pad.showing)
         )
 
@@ -1046,16 +1227,8 @@ class RealtimeSession:
                         # People walking past or a turning head: no still picture this time, the next one tries again.
                         self._log(f"[realtime] observation skipped: {exc}")
                         image = None
-                    async with self._image_lock:
-                        if (
-                            image is not None
-                            and self._observation_ready()
-                            and self.vision.allows(revision)
-                            and (self.companion is None or self.companion.observation_revision() == view_revision)
-                        ):
-                            await self.provider.send_image(image, context=context)
-                            self.stats["images_sent"] += 1
-                            self.stats["proactive_images_sent"] += 1
+                    if image is not None:
+                        await self._send_picture(image, revision, context, await_reply=False, observation=view_revision)
             # Waiting after capture/send bounds both the rate and outstanding work, even on a slow connection.
             await asyncio.sleep(OBSERVATION_SECONDS)
 
@@ -1063,6 +1236,7 @@ class RealtimeSession:
         """The tools and instructions of this conversation, made when it connects (maybe hours after run() began):
         whether the owner has a PIN is read then, and the PIN check itself reads it again each time."""
         self._pin_set = bool(pin.current())
+        spoken_pin = not self._continuous or getattr(self._attention, "transcribe", None) is not None
         tools = build_tools(
             self.config,
             self.provider.supports_images,
@@ -1073,6 +1247,7 @@ class RealtimeSession:
             mosaic=bool(self._rooms),
             places=self._places,
             pin_set=self._pin_set,
+            spoken_pin=spoken_pin,
             keypad=self._pin_pad_factory is not None,
             volume=self._volume is not None,
             skip_turn=self.provider.silent_turns,
@@ -1099,11 +1274,18 @@ class RealtimeSession:
             rooms=self._rooms,
             places=self._places,
             pin_set=self._pin_set,
+            spoken_pin=spoken_pin,
             keypad=self._pin_pad_factory is not None,
             proactive_vision=self.proactive_vision,
         )
         if self.companion is not None:
             instructions = self.companion.instructions(self.vision.mode)
+            if self._continuous:
+                instructions += (
+                    " Use voice_status and vision_sources to check current routes after manual changes. "
+                    "Observation frames show the Pocket. Tool results identify requested images. "
+                    "For show_suggestion, the pending tool result tells you when the image is displayed or why it failed."
+                )
             if not self.provider.supports_images:
                 instructions += " This voice model cannot interpret images. Visual target selection and gesture identification require a vision-capable voice model; tracking status and stopping remain available."
             if searches:
@@ -1244,7 +1426,7 @@ class RealtimeSession:
         self._log("[realtime] listening for a voice before connecting (Ctrl-C to quit)")
         from .processing import SpeechActivity
 
-        activity = SpeechActivity(self.mic.sample_rate) if self._speech_activity is not None else None
+        activity = SpeechActivity(self.mic.sample_rate) if self._local_activity else None
         gate = VoiceGate(self.mic.sample_rate, noise_rms=self._vad.noise, speech_activity=activity)
         stopped = asyncio.create_task(self._ended.wait())
         opened = asyncio.create_task(self._open_requested.wait())
@@ -1274,6 +1456,7 @@ class RealtimeSession:
                     if captured < generation or (recording_phrase is not None and captured < self._standby_since):
                         continue
                     if recording_phrase is not None:
+                        self._observe_reply_pause(captured, chunk, rms)
                         prefix = recording_phrase.feed(chunk, rms)
                         if prefix is None or self._clock() - captured > MAX_RECORDING_PREFIX_AGE:
                             continue
@@ -1286,7 +1469,9 @@ class RealtimeSession:
                         continue
                     if self._previous_seconds:
                         self.opened_because = "recording_stopped"
-                        self._awaiting_post_rec_speech = not self._vad.voiced(rms)
+                        # This first free-speech chunk goes straight to the provider as preroll.
+                        answering = self._reply is not None and self._reply.feed(chunk, rms)
+                        self._awaiting_post_rec_speech = not (answering or self._vad.voiced(rms))
                         return [chunk]
                 trusted = self._input_gate is None or self._input_gate() is None
                 if gate.feed(chunk, rms, trusted):
@@ -1296,7 +1481,8 @@ class RealtimeSession:
                         self._deciding = True
                     answered = False
                     try:
-                        self._vad.noise = gate.sense.floor
+                        if gate.sense.floor is not None:
+                            self._vad.noise = gate.sense.floor
                         if self._attention_now:
                             self._attention = self._attention_now()
                         if self._attention is None:
@@ -1444,6 +1630,52 @@ class RealtimeSession:
     def _output_level(self) -> float:
         return self.out.recent_level(self._echo_window)
 
+    def _start_voice(self, preroll: list[bytes] | None = None) -> None:
+        self._local_turn += 1
+        self._quiet_ms = 0.0
+        self._fresh_voice_heard = True
+        self._awaiting_post_rec_speech = False
+        self.provider.speech_started(self._local_turn)
+        if preroll and self._record_phrase is not None and self._reply is not None:
+            # The local REC gate has already admitted exactly this phrase by name.
+            self._reply.turn = self._local_turn
+            self._reply.phrase = self._record_phrase
+            self._reply.pcm = list(preroll)
+            self._reply.done.clear()
+            self._reply.finish_if_quiet()
+        elif preroll and self._reply is not None and self._reply.phrase.prefix:
+            self._reply.turn = self._local_turn
+
+    def _observe_reply_pause(self, captured: float, chunk: bytes, rms: float) -> None:
+        reply = self._reply
+        if reply is not None and captured > reply.delivered:
+            reply.discard_partial()
+            reply.phrase.observe_pause(chunk, rms)
+
+    def _capture_reply(self, captured: float, chunk: bytes, rms: float) -> bool:
+        """Whether this microphone chunk entered a locally admitted answer."""
+        reply = self._reply
+        if reply is None or captured <= reply.delivered:
+            return False
+        if self._recording_active():
+            if reply.phrase is not self._record_phrase:
+                return False  # Wait for the next named REC request.
+            reply.pcm.append(chunk)
+        elif reply.feed(chunk, rms):
+            self._start_voice()
+            reply.turn = self._local_turn
+            if reply.identity == "pin" and self._unidentified_pin_turn is None:
+                # Never replace an unidentified answer. Its late captions could still
+                # contain digits even after a later voice or keypad check succeeds.
+                self._unidentified_pin_turn = reply.turn
+        included = reply.turn >= 0 and not reply.done.is_set()
+        reply.finish_if_quiet()
+        if reply.identity == "pin" and reply.done.is_set():
+            # Release proactive vision. A clarification or a failed check can still be
+            # followed by a fresh answer before the challenge expires.
+            self._pin_waiting_for_voice = False
+        return included
+
     async def _send_loop(self) -> None:
         while True:
             item = await self._chunks.get()
@@ -1474,6 +1706,7 @@ class RealtimeSession:
             if self._recording.active:
                 phrase = self._record_phrase
                 if phrase is None or self._record_generation != self._recording.changed_at or phrase.ended:
+                    self._observe_reply_pause(captured, chunk, rms)
                     # Providers with server-side endpointing still need silence to finish this turn.
                     if self._audio_catchup and self._clock() - captured > 0.2:
                         return False
@@ -1502,13 +1735,48 @@ class RealtimeSession:
             return True
         # Audio recorded during the quiet handoff cannot contain the new provider's speaker echo.
         speaking = self.out.speaking() and not self._barged and captured >= self._renewed_at
-        decision = "pass" if self._echo_cancelled else self._duplex.decide(rms, duration, speaking, self._output_level())
+        decision = (
+            "pass"
+            if self._continuous or self._echo_cancelled
+            else self._duplex.decide(rms, duration, speaking, self._output_level())
+        )
         if decision == "pass":
-            if self._vad.voiced(rms):
+            if self._local_speech is not None:
+                local_change = self._local_speech.feed(chunk)
+                voiced = self._local_speech.active
+            else:
+                local_change = None
+                voiced = self._vad.voiced(rms)
+            if (
+                self._reply is not None
+                and self.companion is not None
+                and not self.companion.awaiting_confirmation(self._reply.identity)
+            ):
+                self._reply = None
+            if voiced:
                 self._last_activity = self._clock()
-                self._fresh_voice_heard = True
-                if self._awaiting_post_rec_speech:
-                    self._fresh_voice_required = self._awaiting_post_rec_speech = False
+                if self._continuous:
+                    # Track new microphone onsets even while a code is being delivered.
+                    # Once a challenge is armed, its own post-delivery pause gates the answer.
+                    if not self._fresh_voice_heard or (
+                        not self._recording_active()
+                        and self._reply is None
+                        and (local_change == "start" or self._quiet_ms >= RecordingPhrase.pause_seconds * 1000)
+                    ):
+                        self._start_voice()
+                    self._quiet_ms = 0.0
+                else:
+                    self._fresh_voice_heard = True
+                    if self._awaiting_post_rec_speech:
+                        self._fresh_voice_required = self._awaiting_post_rec_speech = False
+            elif self._continuous:
+                self._quiet_ms += duration
+            if self._continuous and (self._reply is not None or self._pin_waiting_for_voice):
+                included = self._capture_reply(captured, chunk, rms)
+                if not included and (self._reply is None or self._reply.identity == "pin") and any(chunk):
+                    # The provider hears this audio even before a real pause. A low level
+                    # cannot rule out a PIN. No admitted turn can identify this fragment.
+                    self._unidentified_pin_turn = -1
             if not speaking:
                 self._listen(chunk, duration)
             await self.provider.send_audio(chunk, rate)
@@ -1617,8 +1885,28 @@ class RealtimeSession:
     async def _on_event(self, event: RealtimeEvent) -> None:
         if event.kind == "audio":
             self._on_audio(event)
+        elif event.kind == "speech_started":
+            # A real voice boundary can arrive between spoken updates, without an interruption.
+            if self._continuous:
+                self._speech_turn = int(event.turn)
+                self._fresh_voice_required = False
+            else:
+                self._flush_transcripts()
+                self._pin_waiting_for_voice = False
+            self._last_activity = self._clock()
+        elif event.kind in ("transcript_start", "transcript_stop") or (self._continuous and event.kind == "transcript"):
+            self._caption(event)
         elif event.kind == "transcript":
             # Input and output transcription can arrive interleaved for the same turn.
+            if (
+                self._interaction_active
+                and event.role == "user"
+                and self._pin_answer_at is not None
+                and len(self.transcript) < self._pin_answer_at
+            ):
+                # Without a speech start, keep the possible PIN on its own private line. This is
+                # not evidence of a new utterance for voice confirmations or another PIN attempt.
+                self._store_transcripts()
             starts = event.role == "user" and not self._transcripts.get("user", "").strip()
             self._transcripts[event.role] = self._transcripts.get(event.role, "") + event.text
             self._last_activity = self._clock()
@@ -1643,11 +1931,22 @@ class RealtimeSession:
                 if event.turn or self._current_turn:
                     self._cancelled_turns.add(event.turn or self._current_turn)
                 await self.provider.cancel(self.out.clear())
-        elif event.kind == "turn_complete":
+        elif event.kind == "interaction_active":
+            self._interaction_active = True
+            self._record_reply_done = False
+            if not self._continuous and self._transcripts["assistant"]:
+                self._transcripts["assistant"] += " "
+        elif event.kind in ("turn_complete", "interaction_idle"):
+            if self._interaction_active:
+                self._interaction_active = False
+                self._last_activity = self._clock()
             if self._recording_active():
+                # Idle can arrive during the final local pause. Further speech or a new tool clears it.
+                # The REC timer still requires the admitted phrase, tools and playback to finish.
                 self._record_reply_done = True
             self._visual_reply_pending = False
-            self._flush_transcripts()
+            if event.kind == "turn_complete":
+                self._flush_transcripts()
             self.stats["turns"] += 1
         elif event.kind == "usage":
             self._on_usage(event.usage or {})
@@ -1661,14 +1960,25 @@ class RealtimeSession:
         elif event.kind == "go_away":
             if self.provider.resumable():
                 self._log("[realtime] the provider is rotating the connection; resuming the same conversation")
-                await self.provider.resume()
-                self._audio_catchup = True
-                self.stats["resumed"] += 1
+                if self._continuous:
+                    # Stop cancels this receiver, but close still needs the same attachment for interaction.complete.
+                    self._rotation = asyncio.create_task(self._resume_provider())
+                    await asyncio.shield(self._rotation)
+                    self._rotation = None
+                else:
+                    await self._resume_provider()
             else:
                 self._finish("provider_go_away")
 
+    def _waiting_for_voice(self) -> bool:
+        return self._continuous and self._fresh_voice_required and (self._opening is None or self._previous_seconds > 0)
+
     def _on_audio(self, event: RealtimeEvent) -> None:
-        if event.turn in self._cancelled_turns:
+        if self._waiting_for_voice():
+            # Silent history can still prompt speech. Suppress the tail of this segment too.
+            self._cancelled_turns.add(event.turn)
+            return
+        if event.turn in self._cancelled_turns or self._skipped_speech_turn == self._speech_turn:
             return
         if event.rate != self.out.sample_rate:
             raise RuntimeError(f"{self.provider.name} sent {event.rate} Hz audio to a {self.out.sample_rate} Hz output")
@@ -1677,6 +1987,7 @@ class RealtimeSession:
             self._barged = False
             self._reply_gain = self._reply_volume()
         self.out.write(event.pcm if self._reply_gain >= 1.0 else scale_pcm16(event.pcm, self._reply_gain))
+        self._audio_speech_turn = self._speech_turn
         self.stats["audio_out_seconds"] += len(event.pcm) / 2 / event.rate
 
     def _on_usage(self, counters: Dict[str, Any]) -> None:
@@ -1695,20 +2006,66 @@ class RealtimeSession:
             self.stats["usage"]["sum"][key] = self.stats["usage"]["sum"].get(key, 0) + value - self._segment_usage.get(key, 0)
             self._segment_usage[key] = value
 
+    def _caption(self, event: RealtimeEvent) -> None:
+        """Caption streams can overlap. A stopped caption is text, never evidence of a new speaker."""
+        role = event.role
+        if event.kind == "transcript_start":
+            if role == "assistant" and self._waiting_for_voice():
+                return
+            self._captions[event.turn] = (role, "")
+            return
+        if event.turn not in self._captions:
+            return  # The adapter validates starts. This caption began before microphone admission.
+        with self._lines_lock:
+            _, text = self._captions[event.turn]
+            if event.kind == "transcript_stop":
+                del self._captions[event.turn]
+                shown = self._store_line(role, " ".join(text.split()))
+            else:
+                text += event.text
+                self._captions[event.turn] = (role, text)
+                self._last_activity = self._clock()
+                shown = ""
+            self._transcripts[role] = " ".join(value for source, value in self._captions.values() if source == role)
+            # Duplex gives captions no microphone offsets. For an unchecked spoken PIN any
+            # number might be a late fragment, even after an unrelated new utterance.
+            if role == "user" and self._pin_answer_at is None and (self._unverified_pin or self.pins_tried):
+                if any(
+                    self._unverified_pin or any(digits in attempt for attempt in self.pins_tried)
+                    for source, pending in self._captions.values()
+                    if source == "user"
+                    for digits in pin.spoken_digits(pending)
+                ):
+                    self._reserve_pin_answer(len(self.transcript))
+        if shown:
+            self._log_line(role, shown)
+
     def _flush_transcripts(self) -> None:
         self._speech_turn += 1
         self._speech_update.set()
+        self._store_transcripts()
+        self._captions.clear()
+
+    def _store_transcripts(self) -> None:
         for role in ("user", "assistant"):
             with self._lines_lock:
                 text = " ".join(self._transcripts[role].split())
                 self._transcripts[role] = ""
-                if text:
-                    shown = self._shown(len(self.transcript), role, text)
-                    self.transcript.append((self.config.now().isoformat(timespec="minutes"), role, text))
-            if text:
-                self._log(f"{'you' if role == 'user' else self.pet_name}: {shown}")
-                if role == "user":
-                    self._sample_audience()
+                shown = self._store_line(role, text)
+            if shown:
+                self._log_line(role, shown)
+
+    def _store_line(self, role: str, text: str) -> str:
+        if not text:
+            return ""
+        shown = self._shown(len(self.transcript), role, text)
+        self.transcript.append((self.config.now().isoformat(timespec="minutes"), role, text))
+        return shown
+
+    def _log_line(self, role: str, shown: str) -> None:
+        self._log(f"{'you' if role == 'user' else self.pet_name}: {shown}")
+        if role == "user":
+            self._sample_audience()
 
     def _sample_audience(self) -> None:
         """Who is in view as someone speaks (current_audience), off the event loop: recognizing faces takes a
@@ -1724,6 +2081,10 @@ class RealtimeSession:
 
         future.add_done_callback(done)
 
+    def _reserve_pin_answer(self, index: int) -> None:
+        self.pin_asks.append((index, True))
+        self._pin_answer_at = index
+
     def _shown(self, index: int, role: str, text: str) -> str:
         """Line ``index`` as the log shows it. With a PIN set, the owner's answer to a request for it is not shown,
         nor a line that says a PIN tried, and every long number is hidden (a PIN may come before the pet knows it
@@ -1731,7 +2092,12 @@ class RealtimeSession:
         if not self._pin_set:
             return text
         if role == "user" and self._pin_answer_at is not None and index >= self._pin_answer_at:
-            self._pin_answer_at = None
+            if self._pin_waiting_for_voice:
+                # This could still be a late fragment of the original request. Protect it
+                # and keep the next utterance private even if verify_pin never arrives.
+                self._reserve_pin_answer(index + 1)
+            else:
+                self._pin_answer_at = None
             return "(not shown: the answer to a PIN request)"
         if pin.mentions(text, self.pins_tried):
             return "(not shown: it says a PIN)"
@@ -1751,6 +2117,9 @@ class RealtimeSession:
             self._active_calls.add(event.call_id)
         refusal = self._admit_tool(event.name, event.args)
         cancellation = self.companion.admit(event.name, event.args) if self.companion is not None and refusal is None else None
+        if refusal is None and event.name == "skip_turn":
+            # Cut playback now, before the receiver can queue another segment or a new request.
+            self._skip_turn(event)
         capture_image = True
         if event.name == "look_at" or event.name in VIEW_MOVES:
             # A camera move skips its picture when the model chains it with the next one (look_after false).
@@ -1833,7 +2202,7 @@ class RealtimeSession:
     ) -> None:
         admitted_motion = refusal is None and event.name in MOTION_TOOLS
         asked_at, asking = len(self.transcript), bool(self._transcripts["user"].strip())
-        if event.name == "verify_pin":
+        if event.name == "verify_pin" and (not self._continuous or (asking and self._pin_answer_at is None)):
             self.pin_asks.append((asked_at, asking))
         try:
             sensitive = self._carries_a_pin(event)
@@ -1857,7 +2226,7 @@ class RealtimeSession:
                 else:
                     outcome = ToolOutcome({"ok": True, "ending": True}, end=True)
             elif event.name == "skip_turn":
-                outcome = self._skip_turn(event)
+                outcome = ToolOutcome({"ok": True, "note": "Say nothing until someone talks to you."})
             elif event.name == HISTORY_TOOL.name:
                 outcome = ToolOutcome(self._conversation_history(event.args or {}))
             elif event.name == "verify_pin":
@@ -1884,28 +2253,40 @@ class RealtimeSession:
                     event.args,
                     revision,
                 )
-            if outcome.image is not None and not await self._send_picture(outcome.image, revision, outcome.image_context):
-                if event.name in VIEW_MOVES or event.name == "look_at":
-                    field = "new_view" if event.name in VIEW_MOVES else "image"
-                    outcome = ToolOutcome(
-                        {**outcome.result, field: "not seen: image sharing changed during capture; no picture was sent"}
-                    )
-                else:
-                    outcome = ToolOutcome(
-                        {"ok": False, "error": "Image sharing changed during the capture. No picture was sent."}
-                    )
+            if outcome.suggestion is not None:
+                note, shown = await asyncio.shield(asyncio.wrap_future(outcome.suggestion))
+                outcome.result.update(ok=shown, suggestion="shown" if shown else "failed")
+                outcome.result["note" if shown else "error"] = note
+            command_request = outcome.result.get("request_id") if outcome.result.get("confirmation_required") else None
+            if outcome.image is not None and not self._continuous:
+                try:
+                    if not await self._send_picture(
+                        outcome.image, revision, outcome.image_context, tool=(event.name, outcome.result)
+                    ):
+                        outcome = self._missed_picture(event.name, outcome)
+                except ConfigError as exc:
+                    outcome = self._missed_picture(event.name, outcome, str(exc))
             ok = bool(outcome.result.get("ok"))
-            if event.name == "pin_pad" and ok:
-                outcome = await self._show_pin_pad(outcome)
-                ok = bool(outcome.result.get("ok"))
-            elif event.name == "verify_pin" and ok:
-                self._close_pin_pad()  # said right: the keypad is not needed any more
-            if outcome.result.get("pin_needed"):
+            if ok and event.name in ("pin_pad", "verify_pin"):
+                if event.name == "pin_pad":
+                    outcome = await self._show_pin_pad(outcome)
+                    ok = bool(outcome.result.get("ok"))
+                else:
+                    self._close_pin_pad()  # said right: the keypad is not needed any more
+            if self._continuous and event.name in ("pin_pad", "verify_pin"):
+                if ok and self._unidentified_pin_turn is None:
+                    self._unverified_pin = False
+                if ok or outcome.pin_status in ("paused", "locked"):
+                    self._reply = None
+                if event.name == "pin_pad" or self._reply is None:
+                    self._pin_waiting_for_voice = False
+            spoken_pin = outcome.result.get("pin_needed") and (not self._continuous or self._runner.pin_tools[0])
+            if spoken_pin:
                 # The model asks for the PIN next: the owner's next words are its answer, kept nowhere and not
                 # logged, even when no check follows (the conversation ends, or moves to another camera, first).
-                answer_at = len(self.transcript) + (1 if self._transcripts["user"].strip() else 0)
-                self.pin_asks.append((answer_at, True))
-                self._pin_answer_at = answer_at
+                self._pin_waiting_for_voice = self._continuous or self._interaction_active
+                pending = not self._continuous and self._transcripts["user"].strip()
+                self._reserve_pin_answer(len(self.transcript) + (1 if pending else 0))
             if ok and not outcome.result.get("dry_run"):
                 if event.name == "remember":
                     self.kept.append((outcome.result["remembered"], asked_at, asking))
@@ -1950,18 +2331,26 @@ class RealtimeSession:
             spec = self._tool_specs.get(event.name)
             if self._recording is not None and ok and event.name in ("start_recording", "stop_recording"):
                 self._recording.observe(stable_recording(outcome.result), time.monotonic())
-            if self._recording_active():
-                self._record_result_at = self._clock()
-                self._record_result_generation = self._recording.changed_at
-                self._record_reply_done = False
             silent = bool(spec is not None and spec.body_action and ok)
             # Answered before the head moves: live models hold their next words until a call is answered.
             # GPT-Live may transmit a buffered picture with this result. Finish that send before confirming vision off.
-            if outcome.end and event.turn and self._current_turn == event.turn:
-                # The goodbye of this turn is already playing: an agent that answers the result with a second
-                # goodbye (ElevenLabs does) is not heard.
+            if outcome.end and not self._interaction_active and event.turn and self._current_turn == event.turn:
+                # Suppress a second goodbye (ElevenLabs). An asynchronous call can arrive
+                # while the first goodbye is still streaming.
                 self._cancelled_turns.add(event.turn)
-            async with self._image_lock:
+            frame = self._continuous and outcome.image is not None
+            view = self._view_revision() if frame else None
+            issuing_utterance = None
+            if ok and command_request and not self._continuous:
+                issuing_utterance = await self._heard_utterance(event, speech_turn, lambda text: bool(text.strip()))
+            slot = self.provider.image_slot() if frame else nullcontext()
+            async with slot as send, self._image_lock:
+                if frame:
+                    try:
+                        await self._check_frame(event.name, outcome.result, revision, view)
+                    except ConfigError as exc:
+                        outcome = self._missed_picture(event.name, outcome, str(exc))
+                        ok = bool(outcome.result.get("ok"))
                 if outcome.image_commit is not None:
                     if self.vision.allows(revision):
                         outcome.image_commit()
@@ -1971,28 +2360,53 @@ class RealtimeSession:
                 if event.name == "camera_analyze_frame" and ok and not self.vision.allows(revision):
                     outcome = ToolOutcome({"ok": False, "error": "Image sharing changed; request a fresh analysis if enabled"})
                     ok = False
-                command_request = outcome.result.get("request_id") if outcome.result.get("confirmation_required") else None
-                issuing_utterance = None
                 if command_request:
-                    heard = await self._heard_utterance(event, speech_turn, lambda text: bool(text.strip()))
-                    issuing_utterance = heard
                     try:
                         self.companion.require_command_request(command_request)
-                        if heard is None:
+                        if self._continuous:
+                            admitted = (
+                                speech_turn > 0
+                                and speech_turn == self._local_turn
+                                and getattr(self._attention, "transcribe", None) is not None
+                            )
+                        else:
+                            admitted = issuing_utterance is not None
+                        if not ok or not admitted:
                             self.companion.bind_command_utterance(command_request, None)
                     except TOOL_ERRORS as exc:
-                        outcome = ToolOutcome({"ok": False, "error": str(exc)})
+                        if ok:
+                            outcome = ToolOutcome({"ok": False, "error": str(exc)})
                         command_request = None
                         ok = False
+                if frame and outcome.image is not None:
+                    # Identify the source before the next frame reaches the continuous stream.
+                    outcome.result["image_context"] = "Next video frame. " + outcome.image_context
+                if self._recording_active():
+                    self._record_result_at = self._clock()
+                    self._record_result_generation = self._recording.changed_at
+                    self._record_reply_done = False
                 await self.provider.send_tool_result(event.call_id, event.name, outcome.result, silent)
+                if frame and outcome.image is not None:
+                    await self._check_frame(event.name, outcome.result, revision, view)
+                    self._visual_reply_pending = True
+                    await send(outcome.image)
+                    self.stats["images_sent"] += 1
+                if self._continuous and spoken_pin:
+                    self._reply = _SpokenReply("pin", self._clock(), self.mic.sample_rate)
+                    self._pin_waiting_for_voice = True
+                    self._unverified_pin = True
                 if command_request:
                     # Image upload and result delivery may yield to a new user turn.
                     # Arm only after delivery; an intervening utterance invalidates the code.
-                    heard = self._current_utterance(event, speech_turn)
+                    if self._continuous:
+                        issued = speech_turn if speech_turn == self._local_turn else None
+                    else:
+                        heard = self._current_utterance(event, speech_turn)
+                        issued = heard[0] if heard and heard == issuing_utterance else None
                     try:
-                        self.companion.bind_command_utterance(
-                            command_request, heard[0] if heard and heard == issuing_utterance else None
-                        )
+                        self.companion.bind_command_utterance(command_request, issued)
+                        if self._continuous:
+                            self._reply = _SpokenReply(command_request, self._clock(), self.mic.sample_rate)
                     except TOOL_ERRORS as exc:
                         self._log(f"[realtime] voice confirmation canceled during delivery: {exc}")
             if outcome.end and self._ending_since is None:
@@ -2055,7 +2469,15 @@ class RealtimeSession:
 
     def _current_utterance(self, event: RealtimeEvent, turn: int) -> Optional[Tuple[int, str]]:
         if self.provider.delegated_utterance is not None:
-            return self.provider.delegated_utterance(event.turn)
+            heard = self.provider.delegated_utterance(event.turn)
+            if heard is None:
+                return None
+            # GPT-Live timestamps restart on each connection. Count each validated onset once per provider.
+            source = self.provider, heard[0]
+            if self._delegated_source != source:
+                self._delegated_source = source
+                self._local_turn += 1
+            return self._local_turn, heard[1]
         if turn == self._speech_turn:
             return turn, self._transcripts["user"]
         return None
@@ -2078,6 +2500,38 @@ class RealtimeSession:
                 break
         return heard
 
+    async def _heard_reply(self, event: RealtimeEvent, turn: int, matches) -> Optional[Tuple[int, str]]:
+        if not self._continuous:
+            return await self._heard_utterance(event, turn, matches)
+        identity = "pin" if event.name == "verify_pin" else (event.args or {}).get("request_id")
+        reply = self._reply
+        if reply is None or reply.identity != identity or reply.turn != turn:
+            return None
+        try:
+            await asyncio.wait_for(reply.done.wait(), TRANSCRIPT_WAIT_SECONDS)
+        except TimeoutError:
+            return None
+        if self._reply is not reply or reply.turn != turn or not reply.pcm:
+            return None
+        text = await asyncio.to_thread(self._attention.transcribe, b"".join(reply.pcm), self.mic.sample_rate)
+        if event.name == "verify_pin":
+            # Redact locally heard numbers even when the model disagrees or a newer
+            # utterance has already made this answer ineligible for verification.
+            for digits in pin.spoken_digits(text):
+                if pin.MIN_DIGITS <= len(digits) <= pin.MAX_DIGITS and digits not in self.pins_tried:
+                    self.pins_tried.append(digits)
+        if self._reply is not reply or reply.turn != turn:
+            return None
+        if self._unidentified_pin_turn == turn:
+            # Only a complete PIN accounts for the whole utterance. Extra words can
+            # still satisfy the normal verification rule while redaction stays active.
+            with suppress(ConfigError):
+                pin.parse_pin(text)
+                self._unidentified_pin_turn = None
+        if not matches(text):
+            return None
+        return turn, text
+
     async def _confirm_command(self, event: RealtimeEvent, turn: int, cancellation: int) -> ToolOutcome:
         from ..companion.voice_confirmation import confirmation_digits
         from ..live import after_initial_name
@@ -2094,9 +2548,7 @@ class RealtimeSession:
             code = args.get("code")
             if not isinstance(code, str) or len(code) != 2 or not code.isascii() or not code.isdecimal():
                 raise ConfigError("Repeat the two-digit confirmation code")
-            heard = await self._heard_utterance(
-                event, turn, lambda text: confirmation_digits(confirmation_text(text)) is not None
-            )
+            heard = await self._heard_reply(event, turn, lambda text: confirmation_digits(confirmation_text(text)) is not None)
             if heard is None:
                 raise ConfigError("No new spoken confirmation was heard; ask the user to repeat the code")
             return await asyncio.get_running_loop().run_in_executor(
@@ -2112,8 +2564,12 @@ class RealtimeSession:
         except ConfigError as exc:
             return ToolOutcome({"ok": False, "error": str(exc)})
         self.pins_tried.append(digits)
-        heard = await self._heard_utterance(event, turn, lambda text: pin.mentions(text, [digits]))
+        heard = await self._heard_reply(event, turn, lambda text: pin.mentions(text, [digits]))
         if heard is None:
+            if self._continuous and self._reply is None:
+                return ToolOutcome(
+                    {"ok": False, "error": "No active PIN challenge. Request a fresh camera look before asking for the PIN."}
+                )
             return ToolOutcome(
                 {"ok": False, "error": "Those digits are not in what your owner has just said: ask them to say the PIN now"}
             )
@@ -2128,6 +2584,8 @@ class RealtimeSession:
         """Open the keypad the runner allowed (one at a time, waiting off the loop until it shows); a window that
         does not show is an error the model hears."""
         assert self._pin_pad_factory is not None
+        if self._continuous and self._pin_pad is not None:
+            return ToolOutcome({"ok": False, "error": "The PIN keypad is already open."})
         if self._pin_pad is None or not self._pin_pad.showing:
             pad = self._pin_pad_factory(
                 self._typed_pin,
@@ -2152,6 +2610,14 @@ class RealtimeSession:
                     self._pin_pad = None
                 return ToolOutcome({"ok": False, "error": f"The keypad did not open: {exc}"})
         self._log("[realtime] PIN keypad open on the computer")
+        if self._continuous:
+            await asyncio.to_thread(pad.wait)
+            if self._pin_pad is pad:
+                self._pin_pad = None
+            result = pad.results[-1] if pad.results else "closed"
+            if result == "accepted":
+                return ToolOutcome({"ok": True, "pin": "accepted for this conversation"})
+            return ToolOutcome({"ok": False, "error": f"PIN keypad closed without approval: {result}"}, pin_status=result)
         return outcome
 
     def _close_pin_pad(self) -> None:
@@ -2169,6 +2635,8 @@ class RealtimeSession:
             reply = {"result": "error", "reason": str(exc)}
         result = reply["result"]
         self._log(f"[realtime] PIN typed on the keypad: {result}")
+        if self._continuous:
+            return reply
         if result == "accepted":
             note = "and it is right: it holds for this conversation. Go on with what they asked."
         elif result == "wrong":
@@ -2221,15 +2689,20 @@ class RealtimeSession:
             return False
         return True
 
-    def _skip_turn(self, event: RealtimeEvent) -> ToolOutcome:
+    def _skip_turn(self, event: RealtimeEvent) -> None:
         """What the model heard was not for it: nothing more of this turn plays, nor what already started."""
         if not event.turn:
             raise RuntimeError(f"{self.provider.name} sent skip_turn without the turn it keeps silent")
-        self._cancelled_turns.add(event.turn)
-        if self._current_turn == event.turn:
+        if self._interaction_active:
+            # The previous segment of this same request may still be playing.
+            self._skipped_speech_turn = self._speech_turn
+            playing = self._audio_speech_turn == self._speech_turn
+        else:
+            self._cancelled_turns.add(event.turn)
+            playing = self._current_turn == event.turn
+        if playing:
             self.out.clear()
         self._log("[realtime] skip_turn: that was not for the pet; it stays silent")
-        return ToolOutcome({"ok": True, "note": "Say nothing until someone talks to you."})
 
     async def _vision_settings(self, event: RealtimeEvent) -> ToolOutcome:
         """Read or change image sharing. The model understands the request in whatever words it came; turning it
@@ -2285,6 +2758,7 @@ class RealtimeSession:
         return (
             not self._ended.is_set()
             and self._ending_since is None
+            and not self._interaction_active
             and not self._tool_tasks
             and not any(self._motions_pending.values())
             and not self.out.speaking()
@@ -2338,6 +2812,7 @@ class RealtimeSession:
                 # The selected agent model can narrow the adapter's generic capabilities.
                 replacement.supports_images = old.supports_images
                 self.provider = replacement
+                self._interaction_active = False
                 self._segment_usage = {}
                 tools, instructions = self._catalog(continuing=True)
                 instructions += "\n\n" + CONTINUATION_INSTRUCTIONS + "\n\n" + state
@@ -2365,6 +2840,11 @@ class RealtimeSession:
             now = self._clock()
             if self.companion is not None:
                 self.companion.expire_tracking_view()
+            if self._reply is not None and self._reply.identity == "pin" and now - self._reply.delivered >= self.idle_timeout:
+                self._reply = None
+                self._pin_waiting_for_voice = False
+            if self._continuous and not self._provider_ready.is_set():
+                continue
             if now - self._charged_until >= CHECKPOINT_SECONDS:
                 # Another session may have spent the rest of today's budget meanwhile.
                 if self._checkpoint(now) >= self.daily_budget_minutes:
@@ -2379,10 +2859,14 @@ class RealtimeSession:
             if self._ending_since is not None:
                 waited = now - self._ending_since
                 # The goodbye is heard and its gesture done before the session closes.
-                idle = not self.out.speaking() and not self._tool_tasks
+                idle = not self._interaction_active and not self.out.speaking() and not self._tool_tasks
                 if (waited >= END_GRACE_SECONDS and idle) or waited >= END_FLUSH_TIMEOUT_SECONDS:
                     self._finish("end_conversation")
                     return
+                continue
+            # A pause between spoken updates can outlast the REC silence limit or idle timeout.
+            # The hard conversation and daily limits above still apply.
+            if self._interaction_active:
                 continue
             if self._recording_active() and not self._tool_tasks and not self.out.speaking():
                 phrase = self._record_phrase if self._record_generation == self._recording.changed_at else None

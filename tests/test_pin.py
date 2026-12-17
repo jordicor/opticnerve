@@ -21,7 +21,7 @@ from opticnerve.realtime.session import RealtimeSession, unsaid_lines
 from opticnerve.realtime.tools import ToolRunner, build_instructions, build_tools
 
 from .helpers import CAMERA_ENV, enroll_owner, temp_home
-from .test_realtime import FakeMic, FakeOut, FakeProvider, end_after, mic_item
+from .test_realtime import FakeContinuousProvider, FakeMic, FakeOut, FakeProvider, end_after, mic_item
 
 NOW = datetime(2026, 11, 22, 21, 0, tzinfo=timezone.utc)
 # A quick hash for tests (the real one takes PBKDF2's ITERATIONS).
@@ -220,17 +220,19 @@ class PinConversationTests(unittest.TestCase):
         self.enterContext(patch.object(session_module, "TICK_SECONDS", 0.01))
         self.enterContext(patch.object(session_module, "TRANSCRIPT_WAIT_SECONDS", 0.1))
 
-    def converse(self, steps: Any, pin_pad: Any = None) -> Tuple[RealtimeSession, FakeProvider, List[str], FakeElsewhere]:
+    def converse(
+        self, steps: Any, pin_pad: Any = None, *, provider_type=FakeProvider, attention=None, mic=None
+    ) -> Tuple[RealtimeSession, FakeProvider, List[str], FakeElsewhere]:
         logs: List[str] = []
         elsewhere = FakeElsewhere()
-        provider = FakeProvider(script=end_after(steps))
+        provider = provider_type(script=end_after(steps))
         config = Config.load("")
         owner = enroll_owner("Jordi")
         session = RealtimeSession(
             config,
             provider,
             RecordingBody(config, time_scale=0),
-            FakeMic([mic_item(0.1)], end=False),
+            mic or FakeMic([mic_item(0.1)], end=False),
             FakeOut(),
             gate="always",
             vision=VisionState("on-demand"),
@@ -238,6 +240,7 @@ class PinConversationTests(unittest.TestCase):
             audience=lambda: Audience("home", "", (owner,)),
             elsewhere=elsewhere,
             pin_pad=pin_pad,
+            attention=attention,
         )
         summary = asyncio.run(asyncio.wait_for(session.run(), 20))
         logs.append(str(summary))
@@ -253,7 +256,8 @@ class PinConversationTests(unittest.TestCase):
             provider.emit(kind="transcript", role="user", text="Mochi, mira la oficina")
             await call("look_at_place", {"place": "oficina"})
             provider.emit(kind="transcript", role="assistant", text="Claro, dime tu PIN")
-            provider.emit(kind="turn_complete")
+            provider.emit(kind="interaction_active")
+            provider.emit(kind="speech_started")
             provider.emit(kind="transcript", role="user", text="cuatro siete dos uno")
             await call("verify_pin", {"pin": "9999"})  # not what was said: no try
             await call("verify_pin", {"pin": "4721"})
@@ -339,20 +343,191 @@ class PinConversationTests(unittest.TestCase):
                 _, provider, _, _ = self.converse(ask)
         self.assertIn("verify_pin", provider.connected[0][1])
 
+    async def speak(self, provider, mic, *, immediate=False):
+        count = len(provider.audio)
+        # The previous answer already ended with a pause. Repeat immediately.
+        items = list(provider.reply_audio())[1 if count or immediate else 0 :]
+        for item in items:
+            mic.queue.put(item)
+        while len(provider.audio) < count + len(items):
+            await asyncio.sleep(0.01)
+
+    def test_duplex_keeps_late_pin_fragments_private_with_or_without_verification(self):
+        from opticnerve.live import Attention
+
+        async def talk(provider):
+            provider.caption("request", "Show the office")
+            provider.emit(kind="tool_call", call_id="ask", name="look_at_place", args={"place": "oficina"})
+            await provider.wait_results(1)
+            await self.speak(provider, mic)
+            provider.caption("late", "camera")
+            provider.emit(kind="interaction_idle")
+            if earlier:
+                provider.caption("clarification", "Which camera?")
+                provider.emit(kind="tool_call", call_id="mismatch", name="verify_pin", args={"pin": "9999"})
+                await provider.wait_results(2)
+                await self.speak(provider, mic)
+                # The correct check precedes the captions. The earlier clarification is public.
+                provider.emit(kind="tool_call", call_id="check", name="verify_pin", args={"pin": "4721"})
+                await provider.wait_results(3)
+            provider.caption("first", "four seven")
+            await self.speak(provider, mic)
+            provider.caption("later", "What's the weather?")
+            provider.caption("second", "two one")
+            if earlier:
+                # The first answer disagreed with the model and was never tried.
+                provider.caption("earlier", earlier)
+                provider.caption("earlier-a", earlier[:2])
+                provider.caption("earlier-b", earlier[2:])
+                provider.caption("number", "It's 32 degrees outside")
+
+        for first, repeat, earlier in (
+            (None, None, None),
+            ("6530", "four seven two one", "6530"),
+            ("veintitrés cuarenta", "4721", "2340"),
+            ("Un momento, 4721", "One second, 4721", "4721"),
+        ):
+            with self.subTest(first=first), temp_home(CAMERA_ENV):
+                set_quick_pin()
+                mic = FakeMic([], end=False)
+                answers = iter((first, repeat))
+                attention = Attention(None, "Mochi", lambda pcm, rate: next(answers))
+                session, provider, logs, _ = self.converse(
+                    talk, provider_type=FakeContinuousProvider, attention=attention, mic=mic
+                )
+                self.assertIn("verify_pin", provider.connected[0][1])
+                expected = ["Show the office", "What's the weather?"]
+                if earlier:
+                    self.assertIn("not in what your owner", provider.results[1][2]["error"])
+                    self.assertTrue(provider.results[2][2]["ok"])
+                    self.assertNotIn("1", session.pins_tried)
+                    expected.insert(1, "Which camera?")
+                    if first == "6530":
+                        expected.append("It's 32 degrees outside")
+                    for text in (earlier, earlier[:2], earlier[2:]):
+                        self.assertNotIn(f"you: {text}", logs)
+                self.assertEqual([line[2] for line in session.said()], expected)
+                dropped = unsaid_lines(session.transcript, pin_asks=session.pin_asks, pins_tried=session.pins_tried)
+                self.assertEqual([line[2] for i, line in enumerate(session.transcript) if i not in dropped], expected)
+                self.assertNotIn("four seven", "\n".join(logs))
+                self.assertNotIn("two one", "\n".join(logs))
+
+    def test_duplex_paused_pin_closes_the_spoken_challenge(self):
+        from opticnerve.live import Attention
+
+        async def talk(provider):
+            provider.emit(kind="tool_call", call_id="ask", name="look_at_place", args={"place": "oficina"})
+            await provider.wait_results(1)
+            await self.speak(provider, mic)
+            for count in (2, 3):
+                provider.emit(kind="tool_call", call_id=str(count), name="verify_pin", args={"pin": "1111"})
+                await provider.wait_results(count)
+
+        with temp_home(CAMERA_ENV), patch.object(session_module, "RETRY_FIRST_SECONDS", 0):
+            set_quick_pin()
+            pin.verify("1111")
+            pin.verify("1111")
+            mic = FakeMic([], end=False)
+            attention = Attention(None, "Mochi", lambda pcm, rate: "1111")
+            _, provider, _, _ = self.converse(talk, provider_type=FakeContinuousProvider, attention=attention, mic=mic)
+            self.assertIn("Too many wrong PINs", provider.results[1][2]["error"])
+            self.assertIn("No active PIN challenge", provider.results[2][2]["error"])
+            self.assertEqual(pin.status()["failures"], 3)
+
+    def test_duplex_keypad_returns_once_without_sending_the_pin_or_a_text_turn(self):
+        from opticnerve.live import Attention
+
+        class Pad(FakePad):
+            def wait(self):
+                self.results = [self.check(digits)["result"] for digits in ("9999", "4721")] if accept else []
+
+        async def talk(provider):
+            provider.emit(kind="tool_call", call_id="ask", name="look_at_place", args={"place": "oficina"})
+            await provider.wait_results(1)
+            if spoken:
+                await self.speak(provider, mic, immediate=spoken == "immediate")
+            provider.emit(kind="tool_call", call_id="pad", name="pin_pad", args={})
+            await provider.wait_results(2)
+            if spoken:
+                provider.caption("late", "camera")
+            provider.caption("later", "Tell me the news")
+            if spoken:
+                provider.caption("unchecked", "65")
+                provider.caption("unchecked-end", "30")
+
+        for accept, spoken in ((False, None), (True, None), (True, "after pause"), (True, "immediate")):
+            with self.subTest(accept=accept, spoken=spoken), temp_home(CAMERA_ENV):
+                set_quick_pin()
+                mic = FakeMic([], end=False)
+                attention = Attention(None, "Mochi", lambda pcm, rate: self.fail("Unexpected STT")) if spoken else None
+                session, provider, logs, _ = self.converse(
+                    talk, Pad, provider_type=FakeContinuousProvider, attention=attention, mic=mic
+                )
+                self.assertEqual("verify_pin" in provider.connected[0][1], bool(spoken))
+                self.assertIn("pin_pad", provider.results[0][2]["error"])
+                self.assertEqual(provider.results[1][2]["ok"], accept)
+                self.assertEqual([line[2] for line in session.said()], ["Tell me the news"])
+                self.assertEqual(provider.texts, [])
+                self.assertNotIn("4721", str((provider.results, logs)))
+                self.assertNotIn("you: 65", "\n".join(logs))
+                self.assertNotIn("you: 30", "\n".join(logs))
+
+    def test_gemini_rechecks_remote_access_after_waiting_for_an_image_slot(self):
+        from contextlib import nullcontext
+
+        class Pad(FakePad):
+            def wait(self):
+                self.results = [self.check("4721")["result"]]
+
+        async def talk(provider):
+            def image_slot():
+                set_quick_pin("8642")  # The owner changes the PIN while the captured JPEG waits.
+                return nullcontext(provider.send_image)
+
+            provider.image_slot = image_slot
+            provider.emit(kind="tool_call", call_id="pad", name="pin_pad", args={})
+            await provider.wait_results(1)
+            if not isinstance(provider, FakeContinuousProvider):
+                await asyncio.to_thread(FakePad.made[-1].wait)
+            provider.emit(kind="tool_call", call_id="look", name="look_at_place", args={"place": "oficina"})
+            await provider.wait_results(2)
+
+        for provider_type in (FakeProvider, FakeContinuousProvider):
+            with self.subTest(provider=provider_type), temp_home(CAMERA_ENV):
+                set_quick_pin()
+                _, provider, _, elsewhere = self.converse(talk, Pad, provider_type=provider_type)
+                self.assertEqual(len(elsewhere.looks), 1)
+                self.assertIn("PIN changed", provider.results[1][2]["error"])
+                self.assertEqual(provider.images, [])
+
     def test_a_pin_said_just_before_the_conversation_ends_is_kept_nowhere_either(self):
         async def talk(provider: FakeProvider) -> None:
-            provider.emit(kind="transcript", role="user", text="mira la oficina")
+            provider.emit(kind="speech_started")
+            if before:
+                provider.emit(kind="transcript", role="user", text=before)
+            provider.emit(kind="interaction_active")
             provider.emit(kind="tool_call", call_id="1", name="look_at_place", args={"place": "oficina"})
             await provider.wait_results(1)
             provider.emit(kind="transcript", role="assistant", text="dime tu PIN")
-            provider.emit(kind="turn_complete")
+            provider.emit(kind="interaction_active")
+            if late:
+                # Some or all of the original request arrives after the PIN prompt.
+                provider.emit(kind="transcript", role="user", text=late)
+                provider.emit(kind="speech_started")
+            # In the first case the speech start was missing. No verify_pin follows in any case.
             provider.emit(kind="transcript", role="user", text="cuatro siete dos uno")
+            provider.emit(kind="turn_complete")
 
-        with temp_home(CAMERA_ENV):
-            set_quick_pin()
-            session, _, logs, _ = self.converse(talk)
-        self.assertEqual([text for _, _, text in session.said()], ["mira la oficina", "dime tu PIN"])
-        self.assertNotIn("cuatro siete", "\n".join(logs))
+        for before, late in (("mira la oficina", ""), ("", "mira la oficina"), ("mira", " la oficina")):
+            with self.subTest(late=late), temp_home(CAMERA_ENV):
+                set_quick_pin()
+                session, _, logs, _ = self.converse(talk)
+                # Both camera handoff and conversation memory must omit ambiguous text and the PIN.
+                expected = ([before] if before else []) + ["dime tu PIN"]
+                self.assertEqual([text for _, _, text in session.said()], expected)
+                dropped = unsaid_lines(session.transcript, pin_asks=session.pin_asks)
+                self.assertEqual([line[2] for i, line in enumerate(session.transcript) if i not in dropped], expected)
+                self.assertNotIn("cuatro siete", "\n".join(logs))
 
 
 class UnsaidLinesTests(unittest.TestCase):

@@ -1,8 +1,8 @@
 """Suggestion pictures: the AI shows on the phone what it suggests (a pose, where to stand, a better spot).
 
 An image model edits a fresh Pocket still, or a view of the surroundings map, keeping the same person, place and
-light. Drawing takes seconds, so it runs beside the conversation: the tool answers at once and a note tells the
-model later whether the picture is on the screen or why it failed. Stills and pictures stay in memory.
+light. Drawing takes seconds, so it runs beside the conversation. Its completion reaches the model through
+a later note or the pending function result. Stills and pictures stay in memory.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ class Suggestions:
         instruction: str,
         images: list[bytes],
         check_vision: Callable[[], None],
-        notify: Callable[[str], None],
+        notify: Callable[[str, bool], None],
     ) -> dict:
         """Draw in the background and put the picture on the phone; ``notify`` tells the model how it went."""
         with self._lock:
@@ -124,14 +124,15 @@ class Suggestions:
             f"[The suggestion picture is now on the phone's screen ({shown['width']}x{shown['height']}, made in "
             f"{time.monotonic() - started:.0f} s). Tell them in one short sentence what to look at in it.]",
             notify,
+            ok=True,
         )
 
-    def _finish(self, note: str | None, notify: Callable[[str], None]) -> None:
+    def _finish(self, note: str | None, notify: Callable[[str, bool], None], *, ok: bool = False) -> None:
         with self._lock:
             self._busy = False
             closed = self._closed
         if note is not None and not closed:
-            notify(note)
+            notify(note, ok)
 
 
 def failed(error: BaseException) -> str:

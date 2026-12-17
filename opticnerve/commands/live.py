@@ -24,7 +24,7 @@ from ..pet.hearing import KEEP_DAYS
 from ..security import mask_secret
 from .common import add_audio_source_arg, add_speaker_stream_arg, add_video_source_arg, command
 from .pet import DEFAULT_ARRIVE_MINUTES, DEFAULT_EMPTY_MINUTES, PET_FPS, PET_HEIGHT, PET_WIDTH
-from .realtime import add_audio_processing_arg, add_proactive_vision_arg
+from .realtime import add_audio_processing_args, add_proactive_vision_arg, check_barge_in
 
 DEFAULT_LIVE_IDLE_SECONDS = 20.0
 OPEN_ON = ("attention", "name", "voice")
@@ -209,6 +209,7 @@ class LiveCamera:
                 raise ConfigError(f"The conversation limit must be greater than 0 minutes; got {self.max_minutes:g}")
             # Keys, models and vision are checked before any device opens; each conversation gets a fresh adapter.
             self.probe = self.make_provider()
+            check_barge_in(self.probe, args.no_barge_in)
             if args.proactive_vision:
                 from ..pet.senses import require_vision
 
@@ -1161,7 +1162,7 @@ def register(sub: Any) -> None:
     )
     add_audio_source_arg(live_p)
     add_proactive_vision_arg(live_p)
-    add_audio_processing_arg(live_p)
+    add_audio_processing_args(live_p)
     add_video_source_arg(live_p)
     add_speaker_stream_arg(live_p)
     live_p.add_argument(
@@ -1176,7 +1177,6 @@ def register(sub: Any) -> None:
         default=None,
         help="Limit of one conversation in minutes. Defaults to OPTICNERVE_REALTIME_MAX_MINUTES.",
     )
-    live_p.add_argument("--no-barge-in", action="store_true", help="Never cut the pet's voice when someone talks over it.")
     live_p.add_argument(
         "--mute",
         action="store_true",

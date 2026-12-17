@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import time
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -20,7 +21,7 @@ from opticnerve.realtime.tools import LOOK_TOOLS, ToolRunner
 
 from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_companion import JPEG, Camera
-from .test_realtime import KEYS, FakeMic, FakeOut, FakeProvider, end_after
+from .test_realtime import KEYS, FakeContinuousProvider, FakeMic, FakeOut, FakeProvider, end_after
 
 FRONT = {"id": "phone:1", "label": "Phone front (1)", "facing": "front", "min_zoom": 0.7, "max_zoom": 4}
 
@@ -176,7 +177,7 @@ class ViewTests(unittest.TestCase):
 
 class SourceDeliveryTests(AsyncTestCase):
     async def test_default_changes_only_when_the_session_accepts_the_image(self):
-        for revoke in ("before", "after", "never"):
+        for revoke in ("before", "after", "never", "duplex"):
             with (
                 self.subTest(revoke=revoke),
                 temp_home(),
@@ -191,10 +192,14 @@ class SourceDeliveryTests(AsyncTestCase):
                 async def script(provider):
                     provider.emit(kind="tool_call", call_id="view", name="vision_route", args={"source": "phone:1"})
                     await provider.wait_results(1)
-                    self.assertEqual(provider.results[0][2]["ok"], revoke == "never")
-                    self.assertEqual(tools.views.default()["source"], "phone:1" if revoke == "never" else "pocket")
+                    allowed = revoke in ("never", "duplex")
+                    self.assertEqual(provider.results[0][2]["ok"], allowed)
+                    self.assertEqual(tools.views.default()["source"], "phone:1" if allowed else "pocket")
+                    if revoke == "duplex":
+                        self.assertIn("phone:1", provider.results[0][2]["image_context"])
+                        self.assertEqual(provider.log[:2], ["result:vision_route", "image"])
 
-                provider = FakeProvider(end_after(script))
+                provider = (FakeContinuousProvider if revoke == "duplex" else FakeProvider)(end_after(script))
                 session = RealtimeSession(
                     config,
                     provider,
@@ -209,10 +214,10 @@ class SourceDeliveryTests(AsyncTestCase):
                 )
                 send_picture = session._send_picture
 
-                async def interleaved(image, revision, context=""):
+                async def interleaved(image, revision, context="", **options):
                     if "phone:1" in context and revoke == "before":
                         vision.set_enabled(False)
-                    sent = await send_picture(image, revision, context)
+                    sent = await send_picture(image, revision, context, **options)
                     if "phone:1" in context and revoke == "after":
                         vision.set_enabled(False)
                     return sent
@@ -232,9 +237,11 @@ class SourceDeliveryTests(AsyncTestCase):
             self.assertEqual(output[1]["text"], "Phone front")
             self.assertEqual(output[2]["type"], "input_image")
             gemini = GeminiLive(config)
-            gemini._send_json = AsyncMock()
+            gemini._ready = asyncio.Event()
+            gemini._ready.set()
+            gemini._ws = AsyncMock()
             await gemini.send_image(JPEG, context="Phone rear")
-            context, frame = [call.args[0] for call in gemini._send_json.call_args_list]
+            context, frame = [json.loads(call.args[0]) for call in gemini._ws.send.call_args_list]
             self.assertEqual(context["clientContent"]["turns"][0]["parts"][0]["text"], "Phone rear")
             self.assertFalse(context["clientContent"]["turnComplete"])
             self.assertEqual(set(frame["realtimeInput"]), {"video"})

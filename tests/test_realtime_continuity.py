@@ -2,21 +2,23 @@ import asyncio
 import dataclasses
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from opticnerve.body import RecordingBody
+from opticnerve.companion.recording_voice import RecordingState
 from opticnerve.companion.tools import CompanionTools
 from opticnerve.companion.voice_confirmation import audio_identity
 from opticnerve.config import Config
 from opticnerve.realtime import VisionState, budget
 from opticnerve.realtime import session as session_module
 from opticnerve.realtime.continuity import HISTORY_BYTES, recent_history
+from opticnerve.realtime.gemini import GeminiLive
 from opticnerve.realtime.openai_live import OpenAILive
 from opticnerve.realtime.session import RealtimeSession
 
 from .helpers import AsyncTestCase, phone_audio_state, temp_home
 from .test_companion_views import PhoneCamera
-from .test_realtime import MIC_RATE, FakeMic, FakeOut, FakeProvider, square
+from .test_realtime import MIC_RATE, FakeAttention, FakeContinuousProvider, FakeMic, FakeOut, FakeProvider, b64, square
 
 
 class RenewingFake(FakeProvider):
@@ -231,11 +233,144 @@ class ContinuityTests(AsyncTestCase):
         await self.start(session)
         self.first.emit(kind="tool_call", call_id="once", name="look", args={})
         await self.first.wait_results(1)
+        self.first.emit(kind="interaction_active")
+        self.first.emit(kind="interrupted")
         self.first.emit(kind="go_away", time_left=10)
         self.first.emit(kind="tool_call", call_id="once", name="look", args={})
         await self.first.wait_results(2)
         self.assertEqual(len(session.stats["tool_calls"]), 1)
         self.assertEqual(self.first.resumes, 1)
+        await asyncio.sleep(0.08)
+        self.assertFalse(session._renewal_ready(), "A native resume keeps the unfinished interaction")
+        self.first.emit(kind="turn_complete")
+        await self.wait_until(session._renewal_ready)
+
+    async def test_duplex_counts_only_connected_time_and_keeps_usage_on_failed_close(self):
+        now = 100.0
+        self.first = FakeContinuousProvider(resumable=True)
+        session = self.make(clock=lambda: now)
+        task = await self.start(session)
+        now += 2
+
+        async def rotate():
+            nonlocal now
+            now += 8
+            await asyncio.sleep(0.03)  # The budget timer runs during the gap.
+            self.first._resumable = False
+
+        self.first.resume = rotate
+        self.first.emit(kind="usage", usage={"total_audio_seconds": 2})
+        async with session._provider_lock:  # A microphone write may be waiting for the new socket.
+            self.first.emit(kind="go_away")
+            await self.wait_until(lambda: session.stats["resumed"] == 1)
+        now += 3
+        self.first.cumulative_usage = {"total_audio_seconds": 5, "total_tokens": 12}
+        self.first.close = AsyncMock(side_effect=RuntimeError("Completion failed"))
+        session.request_stop()
+        with self.assertRaisesRegex(RuntimeError, "Completion failed"):
+            await task
+        result = session.summary()
+        self.assertEqual(result["seconds"], 5)
+        self.assertEqual(result["usage"]["sum"], self.first.cumulative_usage)
+        self.assertEqual(budget.load_usage()[budget.today()]["sessions"], 1)
+
+    def live_one(self):
+        provider = GeminiLive(
+            dataclasses.replace(self.config, gemini_api_key="test-key", realtime_thinking="high"), "gemini-live-1"
+        )
+        provider._send_json = AsyncMock()
+        return provider
+
+    async def test_live_one_barge_in_drops_only_the_old_segment_and_keeps_the_whole_goodbye(self):
+        provider = self.live_one()
+        session = RealtimeSession(self.config, provider, self.body, self.mic, self.out, gate="always", log=self.logs.append)
+        session._catalog()
+
+        async def receive(message):
+            for event in provider._handle(message):
+                await session._on_event(event)
+
+        pcm = square(0.1, rate=provider.output_rate)
+        part = {"inlineData": {"mimeType": "audio/pcm", "data": b64(pcm)}}
+        audio = {"serverContent": {"modelTurn": {"parts": [part]}}}
+        await receive({"serverContent": {"inputTranscription": {"text": "Please check."}}})
+        await receive(audio)
+        await receive({"serverContent": {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}})
+        await session._barge_in()  # Only the playback queue remains. No server interruption.
+        await receive({"voiceActivity": {"type": "ACTIVITY_START"}})
+        await receive({"serverContent": {"inputTranscription": {"text": "Goodbye."}}})
+        await receive(audio)
+        self.assertFalse(session._barged)
+        await receive({"toolCall": {"functionCalls": [{"id": "end", "name": "end_conversation"}]}})
+        await self.wait_until(lambda: not session._tool_tasks)
+        self.assertIsNotNone(session._ending_since)
+        await receive(audio)
+        await receive(
+            {"serverContent": {"turnComplete": True, "interactionStatus": "IDLE"}, "usageMetadata": {"thoughtsTokenCount": 37}}
+        )
+        self.assertEqual(self.out.written, [pcm, pcm, pcm])
+        self.assertEqual([text for _, _, text in session.transcript], ["Please check.", "Goodbye."])
+        self.assertEqual(session.stats["usage"]["sum"]["thought_tokens"], 37)
+
+    async def test_live_one_progress_keeps_the_request_open_through_a_slow_tool_and_rec_silence(self):
+        provider = self.live_one()
+        recording = RecordingState()
+        now = 100.0
+        session = RealtimeSession(
+            self.config,
+            provider,
+            self.body,
+            self.mic,
+            self.out,
+            gate="voice",
+            attention=FakeAttention(True, True),
+            recording=recording,
+            recording_standby=AsyncMock(),
+            next_provider=FakeProvider,
+            clock=lambda: now,
+            idle_timeout=10,
+            vision=VisionState("on-demand"),
+            proactive_vision=True,
+            log=self.logs.append,
+        )
+        session._catalog()
+        session._connected_at = session._charged_until = now
+
+        async def receive(message):
+            for event in provider._handle(message):
+                await session._on_event(event)
+
+        await receive({"serverContent": {"inputTranscription": {"text": "Disable image sharing."}}})
+        progress = {"turnComplete": True, "interactionStatus": "IN_PROGRESS"}
+        await receive({"serverContent": {**progress, "outputTranscription": {"text": "Checking."}}})
+        self.assertFalse(session._observation_ready())
+        recording.observe(True, time.monotonic())
+        call = {"id": "off", "name": "vision_settings", "args": {"action": "disable"}}
+        async with session._image_lock:
+            await receive({"toolCall": {"functionCalls": [call]}})
+            await asyncio.sleep(0)
+            await receive({"serverContent": {**progress, "outputTranscription": {"text": "Still working."}}})
+            provider._send_json.assert_not_awaited()
+        await self.wait_until(lambda: not session._tool_tasks)
+        self.assertEqual(session.vision.mode, "off")
+        reply = {"id": "off", "name": "vision_settings", "response": {"ok": True, "vision": "off"}}
+        provider._send_json.assert_awaited_once_with({"toolResponse": {"functionResponses": [reply]}})
+        now += 13  # Exceed both REC and idle silence limits with no local tool pending.
+        timer = asyncio.create_task(session._timer_loop(60, False))
+        self.addCleanup(timer.cancel)
+        await asyncio.sleep(0.04)
+        self.assertFalse(timer.done())
+        self.assertEqual(session.transcript, [])
+        await receive(
+            {"serverContent": {"outputTranscription": {"text": "Done."}, "turnComplete": True, "interactionStatus": "IDLE"}}
+        )
+        now += 1.1
+        await asyncio.wait_for(timer, 1)
+        self.assertFalse(session._ended.is_set())  # REC standby, not an idle timeout.
+        self.assertEqual(session.stats["turns"], 1)
+        self.assertEqual(
+            [text for _, _, text in session.transcript], ["Disable image sharing.", "Checking. Still working. Done."]
+        )
 
     async def test_older_context_remains_searchable_and_pins_are_excluded(self):
         session = self.make()

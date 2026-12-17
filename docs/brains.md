@@ -283,12 +283,13 @@ summary and the topic you were on (title, goal, open questions, decisions). The 
 learns: a few lasting facts about that person (if they let it), the place and the pet
 itself, each checked on its own (it must cite lines that were sent, of the person it is
 about; it never replaces a fact someone asked to keep). A conversation starts with the topic, the summary (marked as
-history, not instructions) and the latest lines word for word, about 6,000 tokens of the
-131,072 Gemini Live takes, so a conversation cut by `OPTICNERVE_REALTIME_MAX_MINUTES` (30 by
-default) carries on. Gemini gets those latest lines as real conversation turns before
-the first words (`historyConfig.initialHistoryInClientContent`; they make it say nothing
-by themselves), ending with the pet's last line, and its instructions only say how old
-they are; the other providers get them in the instructions. `talk show` prints it,
+history, not instructions) and recent lines so that a conversation cut by
+`OPTICNERVE_REALTIME_MAX_MINUTES` (30 by default) can carry on. Gemini 4 Live receives
+recent conversation turns before the first words. Gemini Live 1 receives quoted
+history in one user message with `turnComplete` set to false. Gemini Live Duplex 1
+receives that context as silent input at creation. The bridge keeps control of
+permissions. Prior requests grant no permission to repeat an action.
+`talk show` prints the history and
 `talk clear --yes` erases it.
 
 Web search: Gemini has Google Search, Grok and OpenAI Live their own `web_search`; OpenAI
@@ -486,8 +487,23 @@ with `uv sync --inexact --extra realtime`, or the GPT-Live WebRTC transport with
 
 `OPTICNERVE_REALTIME_MODEL` and `OPTICNERVE_REALTIME_VOICE` (or `--model`, `--voice`) pick another
 model or voice; empty means the provider default. Keys go into the bridge home `.env`.
-Gemini 4 Live runs in fast mode here: leave `OPTICNERVE_REALTIME_THINKING` empty or
-use `minimal`. Other Gemini 4 thinking levels fail before connecting. Its optional
+For Gemini, choose a model with `--provider gemini --model MODEL`. The voice and
+thinking level remain separate settings. An incompatible level fails before connecting.
+
+| Model | Voice | `OPTICNERVE_REALTIME_THINKING` |
+| --- | --- | --- |
+| `gemini-4-live` (default) | Fast turns | Empty or `minimal` |
+| `gemini-live-1` | Turns in over 70 languages | Empty or `minimal` for fast turns, or `low`, `medium`, `high` |
+| `gemini-live-duplex-1` | Continuous conversation optimized for English | Empty or `medium` (default), `low`, `high` (`minimal` is rejected) |
+
+With reasoning enabled, Gemini Live 1 can speak in several segments while a tool
+works. The bridge waits for the interaction to finish. Duplex listens through its
+own replies and controls interruptions. It requires acoustic isolation or echo
+cancellation when the microphone can pick up the speaker. It rejects `--no-barge-in`.
+Both models can work on tools while talking. With asynchronous reasoning, the model
+does not receive the immediate body-action tools listed below.
+
+With these three models, the optional
 `--proactive-vision` flag on `live` and `realtime` shares up to one current-camera
 image per second while image sharing is enabled, only during an open conversation.
 It can offer useful observations without a new spoken request. It reuses the normal
@@ -496,9 +512,13 @@ checks. Active observations bypass the voice-idle timeout, but not session or da
 limits. Images and additional replies increase provider usage. This opt-in is
 incompatible with `live --mute` and `live --discreet`.
 
-Jibwing's Android **Pocket visual coaching** switch uses this same engine loop with
-filming instructions. Both paths have local simulated coverage; real Gemini 4 latency,
-advice quality and camera/audio acceptance remain pending.
+Jibwing's Android **Pocket visual coaching** switch uses this loop with filming
+instructions. Duplex can keep observing while talking. Synthetic speech reached
+both new providers, and both returned tool calls for a delayed local check.
+In three separate trials with simulated cameras, Duplex skipped the requested
+camera action. Check camera state before relying on a spoken answer. A greeting
+and a requested camera result followed by its image remain unverified on Duplex.
+The new voices still need attended camera, audio and recording tests.
 
 `gemini-3.8-live-extended-thinking` reasons in the background before it answers (`OPTICNERVE_REALTIME_THINKING`
 `low`, `medium` or `high`); it only takes non-blocking functions, and each result starts

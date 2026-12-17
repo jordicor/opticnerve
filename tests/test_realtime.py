@@ -17,6 +17,7 @@ import unittest
 import wave
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -34,6 +35,7 @@ from opticnerve.realtime import budget as usage
 from opticnerve.realtime import session as session_module
 from opticnerve.realtime.audio import (
     LocalSpeaker,
+    SpeechGate,
     VoiceBus,
     alaw_decode,
     alaw_encode,
@@ -47,7 +49,7 @@ from opticnerve.realtime.audio import (
 )
 from opticnerve.realtime.gemini import GeminiLive, gemini_setup_message, history_turns, parse_duration_seconds
 from opticnerve.realtime.openai_compat import OpenAICompatRealtime, session_update_message
-from opticnerve.realtime.openai_live import BACKEND_PREAMBLE, OpenAILive, SpeechGate, live_session_config
+from opticnerve.realtime.openai_live import BACKEND_PREAMBLE, OpenAILive, live_session_config
 from opticnerve.realtime.session import EnergyVad, HalfDuplex, RealtimeSession, VoiceGate
 from opticnerve.realtime.tools import VISION_GUIDANCE, ToolRunner, build_instructions, build_tools
 
@@ -748,6 +750,9 @@ class ToolTests(unittest.TestCase):
             self.assertNotIn("search the web", build_instructions(config, "on-demand"))
             extended = GeminiLive(dataclasses.replace(config, gemini_api_key="k"), "gemini-3.8-live-extended-thinking")
             self.assertFalse(extended.body_language)
+            live_one = dataclasses.replace(config, gemini_api_key="k", realtime_thinking="high")
+            self.assertFalse(GeminiLive(live_one, "gemini-live-1").body_language)
+            self.assertTrue(GeminiLive(dataclasses.replace(live_one, realtime_thinking="minimal"), "gemini-live-1").body_language)
             self.assertTrue(GeminiLive(dataclasses.replace(config, gemini_api_key="k")).body_language)
 
     def test_the_persona_voice_is_used_unless_one_is_given(self):
@@ -1037,6 +1042,35 @@ class FakeProvider:
             self._task.cancel()
         if self._queue is not None:
             self._queue.put_nowait(None)
+
+
+class FakeContinuousProvider(FakeProvider):
+    continuous = seeds_history = supports_proactive_video = True
+    context_updates = body_language = False
+
+    def speech_started(self, turn):
+        self.emit(kind="speech_started", turn=str(turn))
+
+    def image_slot(self):
+        return nullcontext(self.send_image)
+
+    async def close(self, *, rotate=None):
+        if rotate and self.resumable():
+            await rotate()
+        await super().close()
+
+    def caption(self, identity, text, role="user"):
+        self.emit(kind="transcript_start", role=role, turn=identity)
+        self.emit(kind="transcript", role=role, turn=identity, text=text)
+        self.emit(kind="transcript_stop", role=role, turn=identity)
+
+    @staticmethod
+    def reply_audio():
+        # Advance the simulated capture clock across a pause, an answer and its trailing pause.
+        captured = time.monotonic()
+        for level, duration in [(0, 650), (0.1, 350), (0, 650)]:
+            captured += duration / 1000
+            yield captured, square(level, duration), level
 
 
 def end_after(*steps: Callable[[FakeProvider], Awaitable[None]]) -> Callable[[FakeProvider], Awaitable[None]]:
@@ -1564,12 +1598,15 @@ class SessionTests(unittest.TestCase):
     def test_skip_turn_keeps_the_rest_of_that_turn_silent(self):
         async def talk(provider):
             provider.emit(kind="audio", pcm=bytes(480), rate=OUT_RATE, turn="t1")
-            provider.emit(kind="tool_call", call_id="s", name="skip_turn", args={}, turn="t1")
-            await provider.wait_results(1)
-            # Gemini goes on from the result in the same turn: none of it plays.
-            provider.emit(kind="audio", pcm=b"\x01\x00" * 240, rate=OUT_RATE, turn="t1")
-            provider.emit(kind="turn_complete", turn="t1")
+            provider.emit(kind="interaction_active", turn="t1")
+            # The previous segment is still queued. More audio arrives before the tool task can run.
+            provider.emit(kind="tool_call", call_id="s", name="skip_turn", args={}, turn="t1b")
+            provider.emit(kind="audio", pcm=b"\x01\x00" * 240, rate=OUT_RATE, turn="t1b")
+            provider.emit(kind="interaction_active", turn="t1b")
+            provider.emit(kind="audio", pcm=b"\x01\x00" * 240, rate=OUT_RATE, turn="t1c")
+            provider.emit(kind="turn_complete", turn="t1c")
             provider.emit(kind="audio", pcm=b"\x02\x00" * 240, rate=OUT_RATE, turn="t2")
+            await provider.wait_results(1)
 
         provider = FakeProvider(end_after(talk))
         provider.silent_turns = True
@@ -2155,12 +2192,15 @@ class SessionTests(unittest.TestCase):
                 return provider.results[-1][2]
 
             provider.emit(kind="transcript", role="user", text="Track the white horse")
+            provider.emit(kind="interaction_active")  # A progress update before the asynchronous request.
             request = await call("camera_tracking_view", {"target": "object", "description": "the white horse"})
             self.assertTrue(request["ok"], request)
             args = {"request_id": request["request_id"], "code": request["confirmation_code"]}
-            self.assertFalse((await call("camera_confirm_command", args))["ok"], "The model cannot approve its own code")
             provider.emit(kind="transcript", role="assistant", text="Follow the white horse? Repeat " + args["code"])
-            provider.emit(kind="turn_complete")
+            provider.emit(kind="interaction_active")
+            provider.emit(kind="transcript", role="user", text="yes, " + args["code"])
+            self.assertFalse((await call("camera_confirm_command", args))["ok"], "Progress cannot authorize a new code")
+            provider.emit(kind="speech_started")
             provider.emit(kind="transcript", role="user", text="yes, " + args["code"])
             self.assertTrue((await call("camera_confirm_command", args))["ok"])
             selection = {"view_id": "view", "request_id": args["request_id"], "box": [0.5, 0.5, 0.2, 0.4]}
@@ -2175,6 +2215,7 @@ class SessionTests(unittest.TestCase):
                 )["ok"]
             )
             self.assertTrue((await call("camera_track", selection))["ok"])
+            provider.emit(kind="turn_complete")
 
         provider = FakeProvider(end_after(script))
         with patch.object(session_module, "TRANSCRIPT_WAIT_SECONDS", 0.05):
@@ -2187,13 +2228,126 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(camera.start_tracking.call_args.kwargs["object_target"])
         self.assertIn("expires_ns", camera.start_tracking.call_args.kwargs["voice_guard"])
 
+    def test_duplex_uses_admitted_speech_for_new_commands_and_local_confirmation(self):
+        from opticnerve.companion.recording_voice import RecordingState
+        from opticnerve.companion.tools import CompanionTools
+
+        from .helpers import phone_audio_state
+        from .test_companion_settings import SettingsCamera
+
+        camera = SimpleNamespace(
+            can_record=True,
+            can_settings=True,
+            can_track=False,
+            can_aim=False,
+            routes_voice=True,
+            settings=SettingsCamera().settings,
+            command_audio=phone_audio_state,
+            set_setting=Mock(return_value={"changed": True}),
+        )
+        attention = FakeAttention(looking=True, named=None)
+        attention.transcribe = Mock()
+        recording = RecordingState()
+        recording.observe(False, time.monotonic())
+        setting = {"setting": "white_balance", "value": "6000"}
+
+        class Provider(FakeContinuousProvider):
+            async def connect(self, *args):
+                await super().connect(*args)
+                self.emit(kind="audio", turn="early", pcm=square(0.2), rate=OUT_RATE)
+                self.emit(kind="transcript_start", role="assistant", turn="early-caption")
+                self.emit(kind="tool_call", call_id="old", name="camera_set_setting", args=setting)
+
+            async def send_tool_result(self, call_id, name, result, silent):
+                if result.get("confirmation_required"):
+                    # The first caption arrives during delivery, not before the call.
+                    self.caption("request", "Set the white balance to 6000")
+                    await asyncio.sleep(0)
+                await super().send_tool_result(call_id, name, result, silent)
+
+        async def script(provider):
+            await provider.wait_results(1)
+            self.assertIn("fresh microphone", provider.results[0][2]["error"])
+            provider.emit(kind="audio", turn="early", pcm=square(0.2), rate=OUT_RATE)
+            provider.emit(kind="transcript", role="assistant", turn="early-caption", text="Old action")
+            provider.emit(kind="transcript_stop", role="assistant", turn="early-caption")
+            provider.emit(kind="audio", turn="new", pcm=square(0.1), rate=OUT_RATE)
+            provider.emit(kind="interaction_active")
+            provider.emit(kind="transcript_start", role="assistant", turn="model")
+            provider.emit(kind="tool_call", call_id="request", name="camera_set_setting", args=setting)
+            await provider.wait_results(2)
+            provider.emit(kind="transcript", role="assistant", turn="model", text="Checking")
+            provider.emit(kind="transcript_stop", role="assistant", turn="model")
+            provider.emit(kind="interaction_idle")
+            request = provider.results[-1][2]
+            args = {"request_id": request["request_id"], "code": request["confirmation_code"]}
+            provider.caption("model-code", args["code"], "assistant")
+            provider.caption("late", args["code"])
+            provider.emit(kind="tool_call", call_id="stale", name="camera_confirm_command", args=args)
+            await provider.wait_results(3)
+            self.assertFalse(provider.results[-1][2]["ok"])
+            attention.transcribe.assert_not_called()
+            # A clarification finishes. Stopping REC mid-narration cannot create a new answer.
+            pause, speech, tail = provider.reply_audio()
+            for item in (pause, speech, tail):
+                await session._send_chunk(item)
+            recording.observe(True, time.monotonic())
+            await session._send_chunk((tail[0], square(0.22, 100), 0.22))
+            recording.observe(False, time.monotonic())
+            await session._send_chunk((tail[0], square(0.22, 100), 0.22))
+            await session._send_chunk(tail)
+            attention.transcribe.return_value = "Please repeat the code"
+            provider.emit(kind="tool_call", call_id="clarify", name="camera_confirm_command", args=args)
+            await provider.wait_results(4)
+            self.assertFalse(provider.results[-1][2]["ok"])
+            # Starting REC during an answer discards that fragment. Only fresh speech can confirm.
+            await session._send_chunk((tail[0], square(0.14, 100), 0.14))
+            recording.observe(True, time.monotonic())
+            await session._send_chunk(tail)
+            recording.observe(False, time.monotonic())
+            attention.transcribe.return_value = "yes " + args["code"]
+            session.out.speaking_flag = True  # The assistant talks over the answer's trailing pause.
+            for item in (speech, tail):
+                await session._send_chunk(item)
+            session.out.speaking_flag = False
+            provider.emit(kind="tool_call", call_id="reply", name="camera_confirm_command", args=args)
+            await provider.wait_results(5)
+            self.assertTrue(provider.results[-1][2]["ok"], provider.results[-1])
+            for _ in range(2):
+                provider.emit(
+                    kind="tool_call", call_id="set", name="camera_set_setting", args={**setting, "request_id": args["request_id"]}
+                )
+            await provider.wait_results(6)
+
+        mic = FakeMic([mic_item(0) for _ in range(50)] + [mic_item(0.1) for _ in range(25)], end=False)
+        provider = Provider(end_after(script))
+        session = self.make(
+            provider,
+            mic,
+            FakeOut(),
+            gate="voice",
+            attention=attention,
+            recording=recording,
+            recording_standby=Mock(),
+            next_provider=FakeContinuousProvider,
+            companion=CompanionTools(camera, "Mochi"),
+            history=lambda audience: [("user", "Set the white balance"), ("assistant", "Done.")],
+        )
+        self.run_session(session)
+        camera.set_setting.assert_called_once()
+        self.assertEqual(session.out.written, [square(0.1)])
+        # Both the clarification and the answer contain exactly 350 ms of voice and 650 ms of quiet.
+        self.assertEqual([len(call.args[0]) for call in attention.transcribe.call_args_list], [2 * MIC_RATE] * 2)
+        self.assertEqual([line[2] for line in session.said()[:2]], ["Set the white balance to 6000", "Checking"])
+
     def test_speech_arriving_during_object_code_delivery_cannot_confirm_it(self):
         from opticnerve.companion.tools import CompanionTools
 
         from .helpers import phone_audio_state
 
-        for stage in ("image", "result"):
+        for stage in ("image", "result", "duplex", "revoked", "bidi-revoked"):
             with self.subTest(stage=stage):
+                continuous = stage in ("duplex", "revoked")
                 camera = SimpleNamespace(
                     can_record=False,
                     can_settings=False,
@@ -2207,13 +2361,23 @@ class SessionTests(unittest.TestCase):
                 )
                 tools = CompanionTools(camera, "Mochi")
 
-                class InterleavingProvider(FakeProvider):
+                class InterleavingProvider(FakeContinuousProvider if continuous else FakeProvider):
+                    if continuous or stage == "bidi-revoked":
+
+                        def image_slot(self):
+                            if stage in ("revoked", "bidi-revoked"):
+                                session.vision.set_enabled(False)
+                            return nullcontext(self.send_image)
+
                     async def send_image(self, jpeg, *, context=""):
                         await super().send_image(jpeg, context=context)
                         if stage == "image":
                             self.emit(kind="turn_complete")
                             self.emit(kind="transcript", role="user", text="77")
                             await asyncio.sleep(0.02)
+                        elif stage == "duplex":
+                            for item in self.reply_audio():
+                                await session._send_chunk(item)
 
                     async def send_tool_result(self, call_id, name, result, silent):
                         if stage == "result" and result.get("confirmation_required"):
@@ -2223,7 +2387,11 @@ class SessionTests(unittest.TestCase):
                         await super().send_tool_result(call_id, name, result, silent)
 
                 async def script(provider):
-                    provider.emit(kind="transcript", role="user", text="Track the horse")
+                    if continuous:
+                        await session._send_chunk(mic_item(0))
+                        await session._send_chunk(mic_item(0.1))
+                    else:
+                        provider.emit(kind="transcript", role="user", text="Track the horse")
                     provider.emit(
                         kind="tool_call",
                         call_id="view",
@@ -2232,19 +2400,115 @@ class SessionTests(unittest.TestCase):
                     )
                     await provider.wait_results(1)
                     await asyncio.sleep(0.02)
-                    self.assertIsNone(tools._approval, "An utterance during delivery must invalidate the pending code")
-                    camera.start_tracking.assert_not_called()
+                    approvals.append(tools._approval)
 
                 with patch.object(session_module, "TRANSCRIPT_WAIT_SECONDS", 0.05):
-                    self.run_session(
-                        self.make(
-                            InterleavingProvider(end_after(script)),
-                            FakeMic([], end=False),
-                            FakeOut(),
-                            vision=VisionState("on-demand"),
-                            companion=tools,
-                        )
+                    approvals = []
+                    provider = InterleavingProvider(end_after(script))
+                    session = self.make(
+                        provider,
+                        FakeMic([], end=False),
+                        FakeOut(),
+                        vision=VisionState("on-demand"),
+                        companion=tools,
+                        attention=SimpleNamespace(transcribe=Mock()) if continuous else None,
                     )
+                    self.run_session(session)
+                    if stage == "duplex":
+                        self.assertTrue(provider.results[0][2].get("confirmation_required"), provider.results[0])
+                    if stage in ("revoked", "bidi-revoked"):
+                        self.assertIn("camera view changed", provider.results[0][2]["error"])
+                        self.assertEqual(provider.images, [])
+                    self.assertEqual(approvals, [None], "An utterance during delivery must invalidate the pending code")
+                    camera.start_tracking.assert_not_called()
+
+    def test_duplex_recording_keeps_one_admission_when_a_named_phrase_gets_louder(self):
+        from opticnerve.companion.recording_voice import RecordingState
+        from opticnerve.live import Attention
+
+        recording = RecordingState()
+        recording.observe(True, time.monotonic())
+        # After the 1.5 s prefix the conversation VAD first hears moderate speech as its noise floor.
+        items = [mic_item(0, 700), *[mic_item(0.1, 100) for _ in range(23)], mic_item(0.6, 100)]
+        mic = FakeMic(items[:-1], end=False)
+
+        async def script(provider):
+            while len(provider.audio) < len(items) - 2:
+                await asyncio.sleep(0.01)
+            provider.emit(kind="interaction_active")
+            provider.emit(kind="interaction_idle")  # A real Duplex trace went idle inside one WAV.
+            while session.stats["turns"] < 1:
+                await asyncio.sleep(0.01)
+            mic.queue.put(items[-1])
+            while items[-1][1] not in provider.audio:
+                await asyncio.sleep(0.01)
+            provider.emit(kind="interaction_active")
+            provider.emit(kind="interaction_idle")  # Final answer arrives just before the local pause ends.
+            while session.stats["turns"] < 2:
+                await asyncio.sleep(0.01)
+            mic.queue.put(mic_item(0, 600))
+            mic.queue.put(mic_item(0.3, 100))  # Narration after the admitted phrase.
+
+        async def standby():
+            session.request_stop()
+
+        admissions = []
+
+        class Provider(FakeContinuousProvider):
+            def speech_started(self, turn):
+                admissions.append(len(self.audio))
+                super().speech_started(turn)
+
+        provider = Provider(script)
+        session = self.make(
+            provider,
+            mic,
+            FakeOut(),
+            gate="voice",
+            attention=Attention(None, "Mochi", lambda pcm, rate: "Mochi, track the horse"),
+            recording=recording,
+            recording_standby=standby,
+            next_provider=FakeContinuousProvider,
+        )
+        session._awaiting_post_rec_speech = True  # REC restarted after a silent stop.
+        result = asyncio.run(asyncio.wait_for(session.run(), 3))
+        self.assertEqual(result["reason"], "stopped")
+        self.assertTrue(provider.closed)
+        self.assertEqual(admissions, [0])  # The named prefix authorizes the request before any PCM is sent.
+        self.assertEqual(provider.audio, [item[1] for item in items[1:]] + [bytes(19200), bytes(3200)])
+
+    def test_gemini_drops_a_person_view_replaced_while_waiting_to_send(self):
+        from opticnerve.companion.tools import CompanionTools
+
+        camera = SimpleNamespace(
+            can_record=False,
+            can_settings=False,
+            can_track=True,
+            can_aim=False,
+            routes_voice=False,
+            stop_tracking=Mock(),
+            tracking_view=Mock(side_effect=[(b"old", "first"), (b"new", "second")] * 2),
+        )
+
+        def replace_view():
+            tools.run("camera_tracking_view", {"target": "person"}, vision="on-demand")
+            return nullcontext(provider.send_image)
+
+        async def script(provider):
+            provider.emit(kind="tool_call", call_id="view", name="camera_tracking_view", args={"target": "person"})
+            await provider.wait_results(1)
+
+        for provider_type in (FakeProvider, FakeContinuousProvider):
+            with self.subTest(provider=provider_type), patch("opticnerve.companion.subject.SubjectMatcher"):
+                tools = CompanionTools(camera, "Mochi")
+                provider = provider_type(end_after(script))
+                provider.image_slot = replace_view
+                tools.run("camera_subject_challenge", {}, vision="on-demand")
+                self.run_session(
+                    self.make(provider, FakeMic([], end=False), FakeOut(), vision=VisionState("on-demand"), companion=tools)
+                )
+                self.assertIn("new tracking view", provider.results[0][2]["error"])
+                self.assertEqual(provider.images, [])
 
     def test_audio_only_companion_models_cannot_select_visual_tracking_targets(self):
         from opticnerve.companion.tools import CompanionTools
@@ -2982,6 +3246,57 @@ class GeminiAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "Gemini 4 Live"):
             gemini_setup_message("gemini-3.8-live", "", [], proactive_video=True)
 
+    def test_live_one_history_is_silent_reference_text_only_on_the_first_socket(self):
+        history = [("user", "Turn left."), ("assistant", "Done."), ("user", "Turn right.")]
+
+        async def accept(websocket: Any, server: FakeServer) -> None:
+            await server.recv(websocket)
+            await websocket.send(json.dumps({"setupComplete": {}}))
+            if len(server.received) == 1:
+                await server.recv(websocket)  # History
+                await server.recv(websocket)  # Fresh request
+                await websocket.send(json.dumps({"sessionResumptionUpdate": {"newHandle": "resume", "resumable": True}}))
+                await websocket.send(json.dumps({"goAway": {"timeLeft": "5s"}}))
+            await server.collect(websocket)
+
+        async def scenario(config: Config):
+            async with FakeServer([accept, accept]) as server:
+                provider = GeminiLive(config, "gemini-live-1", url=f"ws://127.0.0.1:{server.port}/ws")
+                await provider.connect("Coach", TOOLS, history)
+                await provider.send_text("Where are we?")
+                await collect_until(provider, "go_away")
+                await provider.resume()
+                await provider.close()
+            return server.received
+
+        with temp_home(KEYS):
+            config = Config.load()
+            with self.assertRaisesRegex(ConfigError, "OPTICNERVE_REALTIME_THINKING"):
+                GeminiLive(dataclasses.replace(config, realtime_thinking="xhigh"), "gemini-live-1")
+            first, resumed = asyncio.run(asyncio.wait_for(scenario(dataclasses.replace(config, realtime_thinking="minimal")), 10))
+        setup = first[0]["setup"]
+        self.assertEqual(setup["model"], "models/gemini-live-1")
+        self.assertEqual(setup["generationConfig"]["thinkingConfig"], {"thinkingLevel": "MINIMAL"})
+        self.assertEqual({tool["behavior"] for tool in setup["tools"][1]["functionDeclarations"]}, {"BLOCKING"})
+        self.assertNotIn("historyConfig", setup)
+        self.assertNotIn("Turn left", str(setup))
+        reference = first[1]["clientContent"]
+        self.assertFalse(reference["turnComplete"])
+        self.assertEqual([turn["role"] for turn in reference["turns"]], ["user"])
+        text = reference["turns"][0]["parts"][0]["text"]
+        self.assertIn("reference only", text)
+        self.assertEqual(json.loads(text.split("\n", 1)[1]), [list(line) for line in history])
+        self.assertTrue(first[2]["clientContent"]["turnComplete"])
+        self.assertEqual(resumed, [{"setup": {**setup, "sessionResumption": {"handle": "resume"}}}])
+
+    def test_live_one_reasoning_uses_async_tools_and_supports_proactive_video(self):
+        for level in ("low", "medium", "high"):
+            setup = gemini_setup_message("gemini-live-1", "", TOOLS, thinking=level, proactive_video=True)["setup"]
+            self.assertEqual(setup["generationConfig"]["thinkingConfig"], {"thinkingLevel": level.upper()})
+            self.assertEqual({tool["behavior"] for tool in setup["tools"][1]["functionDeclarations"]}, {"NON_BLOCKING"})
+            self.assertEqual(setup["proactivity"], {"proactiveAudio": True, "proactiveVideo": True})
+            self.assertEqual(setup["realtimeInputConfig"]["turnCoverage"], "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO")
+
     def test_setup_message_shape(self):
         message = gemini_setup_message("gemini-3.8-live", "Be cute.", TOOLS, voice="Puck", resume_handle="h9")["setup"]
         self.assertEqual(message["model"], "models/gemini-3.8-live")
@@ -3133,6 +3448,14 @@ class GeminiAdapterTests(unittest.TestCase):
             history_turns([("system", "x")])
 
     def test_rejected_setup_and_unexpected_close_are_errors(self):
+        client_closed = asyncio.Event()
+
+        async def invalid(websocket: Any, server: FakeServer) -> None:
+            await server.recv(websocket)
+            await websocket.send(json.dumps({"error": {"message": "Invalid setup for gemini-test-key"}}))
+            await websocket.wait_closed()
+            client_closed.set()
+
         async def reject(websocket: Any, server: FakeServer) -> None:
             await server.recv(websocket)
             await websocket.close(1008, "API key not valid")
@@ -3143,8 +3466,11 @@ class GeminiAdapterTests(unittest.TestCase):
             await websocket.close(1011, "internal")
 
         async def scenario() -> List[RealtimeEvent]:
-            async with FakeServer([reject, drop]) as server:
+            async with FakeServer([invalid, reject, drop]) as server:
                 url = f"ws://127.0.0.1:{server.port}/ws"
+                with self.assertRaisesRegex(RuntimeError, r"Invalid setup for \*\*\*"):
+                    await GeminiLive(self.config, "gemini-live-1", url=url).connect("x", [])
+                await asyncio.wait_for(client_closed.wait(), 2)
                 with self.assertRaisesRegex(RuntimeError, "API key not valid"):
                     await GeminiLive(self.config, url=url).connect("x", [])
                 provider = GeminiLive(self.config, url=url)
@@ -3656,6 +3982,11 @@ class ProviderFactoryTests(unittest.TestCase):
                 create_provider(config, "claude")
             gemini = create_provider(config, "gemini", vision="on-demand")
             self.assertEqual((gemini.model, gemini.input_rate, gemini.output_rate), ("gemini-4-live", 16000, 24000))
+            duplex = create_provider(config, "gemini", model="gemini-live-duplex-1", vision="on-demand")
+            self.assertTrue(duplex.continuous)
+            self.assertEqual((duplex.model, duplex.input_rate, duplex.output_rate), ("gemini-live-duplex-1", 16000, 24000))
+            with self.assertRaisesRegex(ConfigError, "low, medium, or high"):
+                create_provider(dataclasses.replace(config, realtime_thinking="minimal"), "gemini", model=duplex.model)
             openai = create_provider(config, "openai", model="gpt-realtime-2.1", telephone=True)
             self.assertEqual((openai.model, openai.input_rate, openai.output_rate), ("gpt-realtime-2.1", 8000, 8000))
             self.assertEqual(create_provider(config, "openai", telephone=False).input_rate, 24000)
@@ -3686,6 +4017,10 @@ class CommandTests(unittest.TestCase):
                 cli.main(["realtime", "--provider", "gemini", "--model", "gemini-3.8-live", "--proactive-vision"]), 2
             )
             self.assertIn("Gemini 4 Live", stderr.getvalue())
+            self.assertEqual(
+                cli.main(["realtime", "--provider", "gemini", "--model", "gemini-live-duplex-1", "--no-barge-in"]), 2
+            )
+            self.assertIn("--no-barge-in", stderr.getvalue())
             body.assert_not_called()
 
     def test_proactive_realtime_reuses_the_body_stream(self):
@@ -3705,19 +4040,26 @@ class CommandTests(unittest.TestCase):
             temp_home(KEYS),
             patch("opticnerve.realtime.require_websockets_connect"),
             patch("opticnerve.realtime.session.RealtimeSession", Session),
-            patch("opticnerve.realtime.audio.LocalSpeaker"),
-            patch("opticnerve.body.AudioStream"),
+            patch("opticnerve.realtime.audio.LocalSpeaker") as speaker,
+            patch("opticnerve.body.AudioStream") as microphone,
+            patch("opticnerve.realtime.processing.create_processor") as processor,
             patch("opticnerve.pet.senses.require_vision"),
             patch("opticnerve.pet.pictures.fresh_picture", return_value=b"shared frame") as picture,
             patch("sys.stdout", new_callable=io.StringIO),
             patch("sys.stderr", new_callable=io.StringIO),
         ):
+            processor.return_value.stats.return_value = {}
+            microphone.return_value.__enter__.return_value.stats.return_value = {}
             self.assertEqual(
                 cli.main(
                     [
                         "realtime",
                         "--provider",
                         "gemini",
+                        "--model",
+                        "gemini-live-duplex-1",
+                        "--audio-processing",
+                        "aec-nvidia",
                         "--proactive-vision",
                         "--vision",
                         "on-demand",
@@ -3727,9 +4069,49 @@ class CommandTests(unittest.TestCase):
                 ),
                 0,
             )
+            self.assertTrue(captured["local_activity"])
+            self.assertIs(microphone.call_args.kwargs["processor"], processor.return_value)
+            speaker.assert_called_once_with(24000, on_render=processor.return_value.render)
             self.assertTrue(captured["proactive_vision"])
             self.assertEqual(captured["picture"](), b"shared frame")
             picture.assert_called_once_with(captured["body"])
+
+    def test_duplex_realtime_skips_probe_echo_hint_without_calibration(self):
+        from opticnerve import cli
+
+        class Session:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def run(self):
+                return {"reason": "stopped"}
+
+        with (
+            temp_home(KEYS),
+            patch("opticnerve.realtime.require_websockets_connect"),
+            patch("opticnerve.realtime.session.RealtimeSession", Session),
+            patch("opticnerve.body.body_lease"),
+            patch("opticnerve.body.AudioStream"),
+            patch("opticnerve.realtime.audio.VoiceBus"),
+            patch("sys.stdout", new_callable=io.StringIO),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            self.assertEqual(
+                cli.main(
+                    [
+                        "realtime",
+                        "--provider",
+                        "gemini",
+                        "--model",
+                        "gemini-live-duplex-1",
+                        "--audio-processing",
+                        "off",
+                        "--dry-run-body",
+                    ]
+                ),
+                0,
+            )
+            self.assertNotIn("probe-echo", stderr.getvalue())
 
     def test_local_audio_does_not_open_the_real_camera_speaker(self):
         from opticnerve import cli
@@ -3759,7 +4141,7 @@ class CommandTests(unittest.TestCase):
     def test_realtime_refuses_before_opening_devices(self):
         from opticnerve import cli
 
-        with temp_home(KEYS):
+        with temp_home({**KEYS, "OPTICNERVE_SHARE_IMAGES": "false"}):
             usage.charge(usage.today(), 999.0)
             with (
                 patch("opticnerve.realtime.require_websockets_connect"),
@@ -3769,6 +4151,8 @@ class CommandTests(unittest.TestCase):
             ):
                 self.assertEqual(cli.main(["realtime"]), 2)
                 self.assertIn("used up", stderr.getvalue())
+                self.assertEqual(cli.main(["realtime", "--vision", "on-demand"]), 2)
+                self.assertIn("owner turned image sharing off", stderr.getvalue())
                 bus.assert_not_called()
                 mic.assert_not_called()
 

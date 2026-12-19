@@ -341,7 +341,19 @@ class WebRTCTests(unittest.TestCase):
                 [m["content"] for m in sent if m["type"] == "session.thinking.append"],
                 [self.rtc.VIDEO_STOPPED_NOTE, self.rtc.VIDEO_RESUMED_NOTE],
             )
+            # close() drops any queued video frame before draining session.close.
+            self.assertTrue(await provider.send_video_frame(jpeg))
+            self.assertEqual(track._frames.qsize(), 1)
+            seen_queued_before_end = []
+            orig_end = provider._end_session
+
+            async def check_cleared():
+                seen_queued_before_end.append(track._frames.qsize())
+                return await orig_end()
+
+            provider._end_session = check_cleared
             self.assertEqual(await provider.close(), {"voice_seconds": 4.0})
+            self.assertEqual(seen_queued_before_end, [0])
 
             # Rejected a=inactive in SDP answer fails fast AND closes the billable session gracefully.
             for rejected_sdp in (

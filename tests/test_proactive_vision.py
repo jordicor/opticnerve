@@ -447,13 +447,14 @@ class GeminiVideoTests(AsyncTestCase):
             recording.observe(True, time.monotonic())
             rec_provider = FakeLiveVideoProvider()
             rec_mic = FakeMic([], end=False)
+            rec_out = FakeOut()
             rec_standby = AsyncMock()
             rec_session = RealtimeSession(
                 config,
                 rec_provider,
                 RecordingBody(config),
                 rec_mic,
-                FakeOut(),
+                rec_out,
                 vision=VisionState("on-demand"),
                 companion=CompanionTools(camera, "Mochi"),
                 proactive_vision=True,
@@ -470,12 +471,12 @@ class GeminiVideoTests(AsyncTestCase):
                 async with asyncio.timeout(2):
                     while not rec_session.waiting:
                         await asyncio.sleep(0.005)
+                rec_session._record_result_generation = recording.generation
+                rec_session._record_result_at = time.monotonic()
                 self.assertTrue(rec_session.open_now("Handle REC request."))
                 async with asyncio.timeout(2):
                     while rec_session._connected_at is None:
                         await asyncio.sleep(0.005)
-                rec_session._record_result_generation = recording.generation
-                rec_session._record_result_at = time.monotonic()
                 self.assertFalse(rec_session.provider.proactive_video)
                 # A pending user transcript without a spoken reply (no turn_complete) must not block upgrade.
                 rec_provider.emit(kind="transcript", role="user", text="Hold that angle")
@@ -492,11 +493,17 @@ class GeminiVideoTests(AsyncTestCase):
                 self.assertEqual(rec_session.stats["renewed"], 1)
                 rec_standby.assert_not_awaited()
                 self.assertIn("Hold that angle", str(rec_session.provider.histories))
-                # External REC start wakes _observe_camera immediately and calls stop_video().
+                # External REC start while audio is playing wakes _observe_camera immediately and calls stop_video().
+                rec_out.speaking_flag = True
                 stops_before = rec_session.provider.video_stops
                 recording.observe(True, time.monotonic() + 2.0)
                 async with asyncio.timeout(1):
                     while rec_session.provider.video_stops <= stops_before:
+                        await asyncio.sleep(0.005)
+                # Once playback ends, the session exits into recording standby.
+                rec_out.speaking_flag = False
+                async with asyncio.timeout(1):
+                    while rec_standby.await_count == 0:
                         await asyncio.sleep(0.005)
             finally:
                 rec_session.request_stop()
@@ -547,12 +554,12 @@ class GeminiVideoTests(AsyncTestCase):
                 async with asyncio.timeout(2):
                     while not abort_session.waiting:
                         await asyncio.sleep(0.005)
+                abort_session._record_result_generation = restarted.generation
+                abort_session._record_result_at = time.monotonic()
                 self.assertTrue(abort_session.open_now("Handle REC request."))
                 async with asyncio.timeout(2):
                     while abort_session._connected_at is None:
                         await asyncio.sleep(0.005)
-                abort_session._record_result_generation = restarted.generation
-                abort_session._record_result_at = time.monotonic()
                 restarted.observe(False, time.monotonic() + 1.0)
                 await asyncio.wait_for(standby_reached.wait(), 2)
                 result = await asyncio.wait_for(abort_task, 2)

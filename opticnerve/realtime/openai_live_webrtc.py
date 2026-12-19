@@ -421,6 +421,10 @@ class OpenAILiveWebRTC(LiveProtocol, EventStream):
                 await self._sync_video_note(VIDEO_STOPPED_NOTE)
 
     async def close(self) -> Optional[Dict[str, float]]:
+        self._video_generation += 1
+        self._video_active = False
+        if self._video is not None:
+            self._video.clear()
         if self._peer is None:
             return self._final_usage
         try:

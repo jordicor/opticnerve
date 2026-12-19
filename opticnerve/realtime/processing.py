@@ -20,6 +20,7 @@ from ..proc import uv_sync_hint
 
 MODES = ("off", "aec-nvidia")
 SETTINGS_FILE = "audio-processing.json"
+SUPPORTED_RATES = (8000, 16000, 24000)
 
 
 def processing_mode(camera: str, override: str | None = None) -> str:
@@ -47,37 +48,91 @@ def create_processor(mode: str, provider: Any, gain: float) -> MicrophoneProcess
         return None
     if mode != "aec-nvidia":
         raise ConfigError(f"Unknown audio processing mode: {mode!r}")
-    if provider.name != "gemini" or provider.input_rate != 16000:
-        raise ConfigError("aec-nvidia currently requires Gemini at 16 kHz; select --audio-processing off for this provider")
-    return MicrophoneProcessor(provider.output_rate, gain)
+    if provider.name == "gemini" and provider.input_rate == 16000:
+        return MicrophoneProcessor(provider.output_rate, gain, capture_rate=provider.input_rate)
+    if provider.name == "openai-live" and provider.input_rate in SUPPORTED_RATES:
+        return MicrophoneProcessor(provider.output_rate, gain, capture_rate=provider.input_rate)
+    raise ConfigError(
+        "aec-nvidia requires Gemini at 16 kHz or OpenAI GPT-Live at 8/16/24 kHz; select --audio-processing off for this provider"
+    )
+
+
+class _FixedRateConverter:
+    """Continuous PyAV resampler emitting exact 20 ms int16 mono frames without cumulative drift."""
+
+    def __init__(self, in_rate: int, out_rate: int):
+        try:
+            import av
+            import numpy as np
+        except ImportError as exc:
+            raise ConfigError(f"Missing AEC dependencies. Install them: {uv_sync_hint('audio-processing')}") from exc
+        self.av, self.np = av, np
+        self.in_rate, self.out_rate = in_rate, out_rate
+        self.in_samples = in_rate // 50
+        self.out_samples = out_rate // 50
+        self.resampler = av.AudioResampler(format="s16", layout="mono", rate=out_rate)
+        self.pts = 0
+        self.buffer = np.empty(0, np.int16)
+        self._primed = False
+
+    def convert(self, pcm: bytes) -> bytes:
+        samples = self.np.frombuffer(pcm, "<i2")
+        if len(samples) != self.in_samples:
+            raise RuntimeError(f"Expected complete 20 ms PCM frames at {self.in_rate} Hz")
+        frame = self.av.AudioFrame.from_ndarray(samples.reshape(1, -1), format="s16", layout="mono")
+        frame.sample_rate = self.in_rate
+        frame.pts, frame.time_base = self.pts, Fraction(1, self.in_rate)
+        self.pts += self.in_samples
+        pieces = [converted.to_ndarray().reshape(-1).copy() for converted in self.resampler.resample(frame)]
+        out = self.np.concatenate(pieces) if pieces else self.np.empty(0, self.np.int16)
+        if not self._primed:
+            self._primed = True
+            if len(out) < self.out_samples:
+                # Pad the FIR filter's constant startup latency once so every 20 ms call emits exactly 20 ms.
+                out = self.np.concatenate([self.np.zeros(self.out_samples - len(out), self.np.int16), out])
+        self.buffer = self.np.concatenate([self.buffer, out]) if len(self.buffer) else out
+        if len(self.buffer) < self.out_samples:
+            pad = self.np.zeros(self.out_samples - len(self.buffer), self.np.int16)
+            chunk = self.np.concatenate([self.buffer, pad])
+            self.buffer = self.np.empty(0, self.np.int16)
+        else:
+            chunk, self.buffer = self.buffer[: self.out_samples], self.buffer[self.out_samples :]
+        return chunk.astype("<i2", copy=False).tobytes()
 
 
 class SpeechActivity:
     """Standard WebRTC speech detection with a short onset and conversational pauses."""
+
+    onset_ms = 200
 
     def __init__(self, rate: int = 16000):
         try:
             import webrtcvad
         except ImportError as exc:
             raise ConfigError(f"Missing WebRTC VAD. Install it: {uv_sync_hint('audio-processing')}") from exc
-        if rate not in (8000, 16000, 32000, 48000):
+        if rate not in (8000, 16000, 24000, 32000, 48000):
             raise ConfigError(f"Unsupported speech detector sample rate: {rate}")
         self.rate = rate
+        self._vad_rate = 16000 if rate == 24000 else rate
+        self._converter = _FixedRateConverter(rate, self._vad_rate) if rate == 24000 else None
         self.detector = webrtcvad.Vad(3)
         self.reset()
 
     def reset(self) -> None:
         self.active = False
+        self.voiced = False
         self.voice_ms = 0
         self.silence_ms = 0
 
     def feed(self, pcm: bytes) -> str | None:
         if len(pcm) != self.rate // 50 * 2:
             raise RuntimeError("Speech activity requires complete 20 ms PCM frames")
-        voiced = self.detector.is_speech(pcm, self.rate)
+        frame = self._converter.convert(pcm) if self._converter is not None else pcm
+        voiced = bool(self.detector.is_speech(frame, self._vad_rate))
+        self.voiced = voiced
         if not self.active:
             self.voice_ms = self.voice_ms + 20 if voiced else 0
-            if self.voice_ms >= 200:
+            if self.voice_ms >= self.onset_ms:
                 self.active = True
                 self.silence_ms = 0
                 return "start"
@@ -257,8 +312,13 @@ class NvidiaDenoiser:
 class MicrophoneProcessor:
     """One cleanup chain for a live body, kept across provider conversations."""
 
-    def __init__(self, render_rate: int, gain: float):
-        SpeechActivity()  # Check every selected dependency before opening the hardware.
+    def __init__(self, render_rate: int, gain: float, capture_rate: int = 16000):
+        if capture_rate not in SUPPORTED_RATES:
+            raise ConfigError(f"Microphone cleanup requires an 8, 16, or 24 kHz microphone; got {capture_rate} Hz")
+        SpeechActivity(capture_rate)  # Check every selected dependency before opening the hardware.
+        self.capture_rate = capture_rate
+        self._to_16k = None if capture_rate == 16000 else _FixedRateConverter(capture_rate, 16000)
+        self._from_16k = None if capture_rate == 16000 else _FixedRateConverter(16000, capture_rate)
         self.echo = EchoStream(render_rate, gain)
         self.noise = NvidiaDenoiser()
         self.timings: deque[float] = deque(maxlen=2000)
@@ -270,7 +330,11 @@ class MicrophoneProcessor:
 
     def capture(self, pcm: bytes, received_at: float) -> bytes:
         started = time.perf_counter()
+        if self._to_16k is not None:
+            pcm = self._to_16k.convert(pcm)
         cleaned = self.noise.process(self.echo.capture(pcm, received_at))
+        if self._from_16k is not None:
+            cleaned = self._from_16k.convert(cleaned)
         with self.lock:
             self.timings.append((time.perf_counter() - started) * 1000)
             self.calls += 1

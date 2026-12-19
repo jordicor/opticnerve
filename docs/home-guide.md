@@ -187,21 +187,27 @@ talking (default 20) it says bye and is a pet again, ready for the next voice.
 Gemini uses the configured model or `gemini-4-live` by default. Try
 `live --provider gemini --model gemini-live-1` for voice turns in over 70 languages.
 Choose `--model gemini-live-duplex-1` for continuous conversation optimized for English.
-The [Pocket 3 USB body](pocket3.md) uses its microphone and a separate Tapo speaker.
+For OpenAI's full-duplex voice, use `live --provider openai-live` (`gpt-live-1.2` by default;
+add `--speech-eagerness low|medium|high` to tune reply timing during pauses, or
+`--transport webrtc --proactive-vision` with `uv sync --inexact --extra webrtc` for live video
+observations). The [Pocket 3 USB body](pocket3.md) uses its microphone and a separate Tapo speaker.
 Changing the voice model does not add the [Wi-Fi companion's recording controls](companion.md)
 to USB webcam mode.
 
-With any of these three models, add `--proactive-vision` to allow brief observations
-from up to one current-camera image per second during the conversation. Duplex can
-keep observing while it speaks. Turning off image sharing pauses observations.
-Quiet observation sessions remain open until stopped or their session or daily
+With any of the three Gemini Live models — or `openai-live` `gpt-live-1.2` over `--transport webrtc` —
+add `--proactive-vision` to allow brief observations
+from up to one current-camera frame per second during the conversation. Both Duplex and
+GPT-Live 1.2 (WebRTC) can keep observing while they speak. Turning off image sharing pauses
+observations. Quiet observation sessions remain open until stopped or their session or daily
 budget is reached, so usage can be higher. This does not enable Guardian or games
 and cannot be combined with `--mute` or `--discreet`.
 
-Check actual camera state before relying on a spoken answer. Duplex skipped the
+Check actual camera state before relying on a spoken answer. Gemini Live Duplex 1 skipped the
 requested action in three synthetic camera trials. Initial image delivery worked,
 but an opening greeting and a camera tool result followed by its image remain
-unverified with the provider. The new voices still need attended acoustic tests.
+unverified with the provider. GPT-Live 1.2 WebSocket and WebRTC live video passed a bounded
+synthetic API probe, while attended physical camera, audio and recording tests remain pending
+for both the new Gemini models and GPT-Live 1.2.
 
 - Room audio goes to the provider only during a conversation, which opens on a voice heard
   locally. Spending guards: `OPTICNERVE_REALTIME_MAX_MINUTES` per conversation and
@@ -436,16 +442,19 @@ default), and sessions have time limits so a forgotten one cannot run up a bill
 speaker and microphone first with `realtime --local-audio`, and run `probe-echo` once
 with the camera so it knows how loud its own echo is.
 
-For Gemini on Windows with an NVIDIA RTX GPU, optional microphone processing uses
+For Gemini (16 kHz) and OpenAI GPT-Live (`openai-live`, 8/16/24 kHz resampled around the 16 kHz
+AEC3 + NVIDIA denoiser chain) on Windows with an NVIDIA RTX GPU, optional microphone processing uses
 WebRTC AEC3 to reduce speaker echo and NVIDIA to suppress background noise.
-Local speech detection opens conversations and, on turn-based models, can
-interrupt playback without waiting for transcription:
+Local speech detection opens conversations and, on turn-based Gemini models and GPT-Live, can
+interrupt playback without waiting for transcription (`--no-barge-in` mutes GPT-Live while speaking):
 
 ```bash
 uv sync --inexact --extra realtime --extra audio-processing
 # Requires the NVIDIA Audio Effects SDK and its denoiser_16k model already installed.
 opticnerve audio-processing aec-nvidia
 opticnerve live --provider gemini
+# Or with OpenAI GPT-Live 1.2 (add --extra webrtc for --transport webrtc):
+opticnerve live --provider openai-live --transport webrtc --proactive-vision
 ```
 
 `audio-processing` without a mode shows the setting; `audio-processing off` disables
@@ -456,8 +465,8 @@ mixed sounds; it needs no chirp calibration. Missing dependencies or an unsuppor
 provider fail explicitly. The SDK path can be set with `NVIDIA_AFX_SDK`; otherwise
 the standard Windows installation directory is used. Processing stays local, and
 Gemini Live turn-based models receive speech with a one-second preroll. The setting
-does not start a background service or enable recording. Other devices and CPU-only
-filters have not been validated with this mode.
+does not start a background service or enable recording. Physical C210 acoustics with
+GPT-Live + `aec-nvidia`, other devices, and CPU-only filters have not been validated yet.
 
 Gemini Live Duplex 1 uses the same local opening checks. During a conversation
 it receives continuous microphone audio, including while it speaks, and decides when

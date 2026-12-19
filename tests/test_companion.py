@@ -371,7 +371,13 @@ class StartupTests(unittest.TestCase):
                 cmd_companion(configured, args)
             self.assertEqual(created[1:], ["checked", "served"])
             config = created[0]
-            return config.realtime_provider, config.realtime_model, config.realtime_voice, config.realtime_transport
+            return (
+                config.realtime_provider,
+                config.realtime_model,
+                config.realtime_voice,
+                config.realtime_transport,
+                config.realtime_speech_eagerness,
+            )
 
         with temp_home():
             configured = dataclasses.replace(
@@ -380,9 +386,98 @@ class StartupTests(unittest.TestCase):
                 realtime_model="gpt-live",
                 realtime_voice="marin",
                 realtime_transport="webrtc",
+                realtime_speech_eagerness="low",
             )
-            self.assertEqual(run("elevenlabs"), ("elevenlabs", "", "", "websocket"))
-            self.assertEqual(run(None), ("openai-live", "gpt-live", "marin", "webrtc"))
+            self.assertEqual(run("elevenlabs"), ("elevenlabs", "", "", "websocket", ""))
+            self.assertEqual(run(None), ("openai-live", "gpt-live", "marin", "webrtc", "low"))
+            with patch("opticnerve.live.local_transcriber", return_value=lambda pcm, rate: ""):
+                multi = dataclasses.replace(
+                    Config.load(),
+                    gemini_api_key="g-test",
+                    openai_api_key="o-test",
+                    elevenlabs_api_key="e-test",
+                    realtime_provider="openai-live",
+                    realtime_speech_eagerness="low",
+                )
+                with patch("opticnerve.realtime.elevenlabs.agent_llms", return_value=[]):
+                    srv = CompanionServer(multi, "t" * 40, None)
+                    srv.check()
+                    self.assertEqual(srv._provider("off", srv._brain("openai-live:gpt-live-1.2"), "auto").speech_eagerness, "low")
+                    self.assertEqual(srv._review_agent(SimpleNamespace(model="claude-opus-5-5")).name, "elevenlabs")
+                    bad = dataclasses.replace(multi, realtime_provider="gemini")
+                    with self.assertRaisesRegex(ConfigError, "requires --provider openai-live"):
+                        CompanionServer(bad, "t" * 40, None).check()
+
+    def test_gpt_live_choices_offer_live_video_coaching_over_webrtc_when_installed(self):
+        with temp_home(), patch("opticnerve.live.local_transcriber", return_value=lambda pcm, rate: ""):
+            config = dataclasses.replace(
+                Config.load(),
+                gemini_api_key="g-test",
+                openai_api_key="o-test",
+                realtime_provider="gemini",
+                realtime_transport="websocket",
+            )
+            # Without aiortc, GPT-Live 1.2 stays offered for audio + on-demand vision without advertising coaching.
+            with patch("opticnerve.companion.server.find_spec", return_value=None):
+                ws_server = CompanionServer(config, "t" * 40, None)
+                ws_server.check()
+                gpt12 = ws_server._brain("openai-live:gpt-live-1.2")
+                gpt11 = ws_server._brain("openai-live:gpt-live-1.1")
+                self.assertEqual((gpt12["label"], gpt11["label"]), ("GPT-Live 1.2", "GPT-Live 1.1"))
+                self.assertFalse(gpt12["proactive_video"])
+                self.assertFalse(gpt11["proactive_video"])
+                self.assertNotIn("live video", gpt12["detail"])
+                # Direct coaching selection must fail fast rather than silently falling back to WebSocket.
+                import sys
+
+                with patch.dict("sys.modules", {"aiortc": None}):
+                    sys.modules.pop("opticnerve.realtime.openai_live_webrtc", None)
+                    with self.assertRaisesRegex(ConfigError, "webrtc"):
+                        ws_server._provider("on-demand", gpt12, "auto", coaching=True)
+
+            # With aiortc + av present, GPT-Live 1.2 advertises proactive_video and selects transport="webrtc" when coaching.
+            calls = []
+
+            def fake_create(cfg, name, **kwargs):
+                calls.append((name, kwargs["model"], kwargs["transport"]))
+                stub = FakeProvider()
+                stub.name = name
+                stub.model = kwargs["model"]
+                stub.supports_images = True
+                stub.supports_proactive_video = name == "gemini" or (
+                    name == "openai-live" and kwargs["model"] == "gpt-live-1.2" and kwargs["transport"] == "webrtc"
+                )
+                return stub
+
+            with (
+                patch("opticnerve.companion.server.find_spec", return_value=object()),
+                patch("opticnerve.companion.server.create_provider", side_effect=fake_create),
+            ):
+                rtc_server = CompanionServer(config, "t" * 40, None)
+                rtc_server.check()
+                gpt12 = rtc_server._brain("openai-live:gpt-live-1.2")
+                gpt11 = rtc_server._brain("openai-live:gpt-live-1.1")
+                self.assertTrue(gpt12["proactive_video"])
+                self.assertFalse(gpt11["proactive_video"])
+                self.assertIn("live video", gpt12["detail"])
+                calls.clear()
+                rtc_server._provider("on-demand", gpt12, "auto", coaching=False)
+                rtc_server._provider("on-demand", gpt12, "auto", coaching=True)
+                rtc_server._provider("on-demand", gpt11, "auto", coaching=False)
+                self.assertEqual(
+                    calls,
+                    [
+                        ("openai-live", "gpt-live-1.2", "websocket"),
+                        ("openai-live", "gpt-live-1.2", "webrtc"),
+                        ("openai-live", "gpt-live-1.1", "websocket"),
+                    ],
+                )
+                # Global OPTICNERVE_SHARE_IMAGES=false disables vision and proactive_video on all offered brains.
+                no_images = dataclasses.replace(config, share_images=False)
+                private_server = CompanionServer(no_images, "t" * 40, None)
+                private_server.check()
+                self.assertTrue(all(not b["vision"] and not b["proactive_video"] for b in private_server.brains))
+                self.assertNotIn("live video", private_server._brain("openai-live:gpt-live-1.2")["detail"])
 
     def test_name_recognition_cpu_limit_reaches_the_local_model(self):
         from unittest.mock import AsyncMock, Mock
@@ -798,6 +893,166 @@ class ServerTests(AsyncTestCase):
             self.assertTrue(self.provider.closed)
             self.assertFalse(self.camera.closed)
 
+    async def test_gateway_gpt_live_1_2_coaching_uses_webrtc_across_restarts_and_rejects_1_1(self):
+        from websockets.asyncio.client import connect
+
+        created = []
+        providers = []
+
+        def fake_create(cfg, name, **kwargs):
+            created.append((name, kwargs["model"], kwargs["transport"]))
+            stub = FakeProvider()
+            stub.name = name
+            stub.model = kwargs["model"]
+            stub.input_rate = 24000
+            stub.output_rate = 24000
+            stub.supports_images = True
+            stub.supports_proactive_video = kwargs["transport"] == "webrtc" and kwargs["model"] == "gpt-live-1.2"
+            providers.append(stub)
+            return stub
+
+        self.app.brains = [
+            {
+                "id": "openai-live:gpt-live-1.2",
+                "provider": "openai-live",
+                "model": "gpt-live-1.2",
+                "family": "OpenAI Live",
+                "vendor": "",
+                "choice": "GPT-Live 1.2 (full-duplex)",
+                "label": "GPT-Live 1.2",
+                "detail": "Full-duplex voice and live video",
+                "vision": True,
+                "proactive_video": True,
+            },
+            {
+                "id": "openai-live:gpt-live-1.1",
+                "provider": "openai-live",
+                "model": "gpt-live-1.1",
+                "family": "OpenAI Live",
+                "vendor": "",
+                "choice": "GPT-Live 1.1 (full-duplex)",
+                "label": "GPT-Live 1.1",
+                "detail": "Full-duplex voice",
+                "vision": True,
+                "proactive_video": False,
+            },
+        ]
+        self.app.config = dataclasses.replace(
+            self.app.config, openai_api_key="o-test", realtime_provider="gemini", realtime_transport="websocket"
+        )
+        self.app.provider_factory = self.app._provider
+        self.enterContext(patch("opticnerve.companion.server.create_provider", side_effect=fake_create))
+        self.enterContext(patch("opticnerve.realtime.session.OBSERVATION_SECONDS", 0.02))
+        async with connect(self.url) as client:
+            await client.send(
+                json.dumps(
+                    {
+                        "type": "auth",
+                        "version": PROTOCOL_VERSION,
+                        "role": "gateway",
+                        "token": "t" * 40,
+                        "camera": {"transport": "usb", "can_record": False, "can_track": False, "can_settings": False},
+                    }
+                )
+            )
+            await self.receive(client, "protocol")
+            await client.send(json.dumps({"type": "camera_ready", "version": PROTOCOL_VERSION}))
+            await self.receive(client, "ready")
+            # GPT-Live 1.2 with pocket_coaching=True requests WebRTC transport even when default transport is websocket.
+            policy = {"require_headset": True, "require_confirmation": True, "authorization_seconds": 300}
+            await client.send(
+                json.dumps(
+                    {
+                        "type": "start",
+                        "brain": "openai-live:gpt-live-1.2",
+                        "ai_language": "auto",
+                        "custom_instructions": "",
+                        "vision": "on-demand",
+                        "pocket_coaching": True,
+                        "command_policy": policy,
+                    }
+                )
+            )
+            audio = await self.receive(client, "audio_config")
+            self.assertEqual((audio["input_rate"], audio["output_rate"]), (24000, 24000))
+            self.assertEqual(created, [("openai-live", "gpt-live-1.2", "webrtc")])
+            await client.send(json.dumps({"type": "audio_ready", "state": phone_audio_state()}))
+            await self.receive(client, "listening")
+            await self.speech(client, rate=24000)
+            await self.receive(client, "talking")
+            async with asyncio.timeout(2):
+                while not providers[0].connected:
+                    await asyncio.sleep(0.01)
+            # Ending the conversation rearms the next provider with coaching WebRTC transport too.
+            providers[0].emit(kind="tool_call", call_id="bye", name="end_conversation", args={})
+            await self.receive(client, "conversation_ended")
+            await self.receive(client, "listening")
+            self.assertEqual(created, [("openai-live", "gpt-live-1.2", "webrtc"), ("openai-live", "gpt-live-1.2", "webrtc")])
+            await client.send(json.dumps({"type": "voice_stop", "reason": "done"}))
+            await self.receive(client, "voice_ended")
+
+            # GPT-Live 1.1 rejects pocket_coaching=True cleanly.
+            await client.send(
+                json.dumps(
+                    {
+                        "type": "start",
+                        "brain": "openai-live:gpt-live-1.1",
+                        "ai_language": "auto",
+                        "custom_instructions": "",
+                        "vision": "on-demand",
+                        "pocket_coaching": True,
+                        "command_policy": policy,
+                    }
+                )
+            )
+            async with asyncio.timeout(3):
+                while True:
+                    raw = await client.recv()
+                    if isinstance(raw, str):
+                        msg = json.loads(raw)
+                        if msg["type"] == "error":
+                            self.assertIn("compatible model", msg["message"])
+                            break
+
+            # OPTICNERVE_SHARE_IMAGES=false refuses vision/coaching requests even if a client sends them.
+        self.app.config = dataclasses.replace(self.app.config, share_images=False)
+        async with connect(self.url) as client2:
+            await client2.send(
+                json.dumps(
+                    {
+                        "type": "auth",
+                        "version": PROTOCOL_VERSION,
+                        "role": "gateway",
+                        "token": "t" * 40,
+                        "camera": {"transport": "usb", "can_record": False, "can_track": False, "can_settings": False},
+                    }
+                )
+            )
+            await self.receive(client2, "protocol")
+            await client2.send(json.dumps({"type": "camera_ready", "version": PROTOCOL_VERSION}))
+            await self.receive(client2, "ready")
+            await client2.send(
+                json.dumps(
+                    {
+                        "type": "start",
+                        "brain": "openai-live:gpt-live-1.2",
+                        "ai_language": "auto",
+                        "custom_instructions": "",
+                        "vision": "on-demand",
+                        "pocket_coaching": True,
+                        "command_policy": policy,
+                    }
+                )
+            )
+            async with asyncio.timeout(3):
+                while True:
+                    raw = await client2.recv()
+                    if isinstance(raw, str):
+                        msg = json.loads(raw)
+                        if msg["type"] == "error":
+                            self.assertIn("OPTICNERVE_SHARE_IMAGES=false", msg["message"])
+                            break
+
     async def test_manual_preview_and_recording_do_not_start_paid_voice(self):
         client = await self.connect()
         await self.receive(client, "ready")
@@ -902,8 +1157,9 @@ class ServerTests(AsyncTestCase):
         self.assertEqual(moving, ["left", "left", "right", "right"])
         await client.close()
 
-    async def speech(self, client):
-        for pcm in [bytes(3200)] * 10 + [square(0.1, 100, 16000)] * 40 + [bytes(3200)] * 10:
+    async def speech(self, client, rate: int = 16000):
+        silence = bytes(rate // 5)
+        for pcm in [silence] * 10 + [square(0.1, 100, rate)] * 40 + [silence] * 10:
             await client.send(b"\x01" + pcm)
 
     async def test_name_opens_once_followups_are_free_and_goodbye_rearms(self):

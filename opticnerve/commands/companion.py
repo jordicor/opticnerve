@@ -102,6 +102,7 @@ def cmd_companion(config: Config, args):
         realtime_model=args.model or (config.realtime_model if configured else ""),
         realtime_voice=args.voice or (config.realtime_voice if configured else ""),
         realtime_transport=config.realtime_transport if configured else "websocket",
+        realtime_speech_eagerness=config.realtime_speech_eagerness if configured else "",
     )
     # Brains without a search of their own (ElevenLabs agents, OpenAI Realtime) search through the owner's ChatGPT plan.
     web_search = web_answer if plan_signed_in() else None

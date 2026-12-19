@@ -75,8 +75,13 @@ class Views:
         self.camera = camera
         self._source = "pocket"
         self._zoom = None
+        self._revision = 0
         self._lock = threading.Lock()
         self._closed = False
+
+    def revision(self) -> int:
+        with self._lock:
+            return self._revision
 
     def close(self):
         with self._lock:
@@ -128,6 +133,7 @@ class Views:
             if self._closed:
                 raise ConfigError("This camera conversation has ended")
             self._source, self._zoom = result["source"]["id"], result.get("zoom")
+            self._revision += 1
             return {"default_view": {"source": self._source, "zoom": self._zoom}, "default_changed": True}
 
     def look(self, check):

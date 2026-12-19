@@ -249,7 +249,11 @@ def require_api_key(value: str, variable: str, provider: str) -> str:
 def require_proactive_video(provider: RealtimeProvider) -> None:
     """Validate the opt-in before opening devices or starting a paid conversation."""
     if not getattr(provider, "supports_proactive_video", False):
-        raise ConfigError("Proactive vision requires Gemini Live 1, Gemini Live Duplex 1, or Gemini 4 Live")
+        if getattr(provider, "name", "") == "openai-live":
+            raise ConfigError("Proactive vision with OpenAI Live requires gpt-live-1.2 over --transport webrtc")
+        raise ConfigError(
+            "Proactive vision requires Gemini Live 1, Gemini Live Duplex 1, Gemini 4 Live, or OpenAI GPT-Live 1.2 over WebRTC"
+        )
 
 
 def create_provider(
@@ -263,6 +267,7 @@ def create_provider(
     transport: str = "websocket",
     standby_seconds: Optional[int] = None,
     wake_threshold: Optional[float] = None,
+    speech_eagerness: str = "",
     language: Optional[str] = None,
 ) -> RealtimeProvider:
     """Build the adapter for one provider; fails before any network traffic on bad config.
@@ -281,6 +286,13 @@ def create_provider(
         raise ConfigError(f"Unknown realtime transport: {transport}. Use websocket or webrtc")
     if transport == "webrtc" and name != "openai-live":
         raise ConfigError("WebRTC requires --provider openai-live")
+    eagerness = (speech_eagerness or config.realtime_speech_eagerness).strip().lower()
+    if eagerness:
+        from .openai_live import validate_speech_eagerness
+
+        validate_speech_eagerness(eagerness)
+        if name != "openai-live":
+            raise ConfigError("OPTICNERVE_REALTIME_SPEECH_EAGERNESS / --speech-eagerness requires --provider openai-live")
     if standby_seconds is not None:
         if transport != "webrtc":
             raise ConfigError("OPTICNERVE_REALTIME_STANDBY_SECONDS requires --transport webrtc")
@@ -314,11 +326,11 @@ def create_provider(
     elif transport == "webrtc":
         from .openai_live_webrtc import OpenAILiveWebRTC
 
-        provider = OpenAILiveWebRTC(config, model, voice, telephone, standby_seconds, wake_threshold)
+        provider = OpenAILiveWebRTC(config, model, voice, telephone, standby_seconds, wake_threshold, speech_eagerness=eagerness)
     elif name == "openai-live":
         from .openai_live import OpenAILive
 
-        provider = OpenAILive(config, model, voice, telephone=telephone)
+        provider = OpenAILive(config, model, voice, telephone=telephone, speech_eagerness=eagerness)
     else:
         from .openai_compat import OpenAICompatRealtime
 

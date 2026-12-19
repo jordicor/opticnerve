@@ -482,7 +482,7 @@ with `uv sync --inexact --extra realtime`, or the GPT-Live WebRTC transport with
 |---|---|---|---|
 | `gemini` (default) | `GEMINI_API_KEY` | `gemini-4-live` | yes |
 | `openai` | `OPENAI_API_KEY` | `gpt-realtime-2.1-mini` | yes |
-| `openai-live` | `OPENAI_API_KEY` | `gpt-live-1.1` | yes (through its backend) |
+| `openai-live` | `OPENAI_API_KEY` | `gpt-live-1.2` | yes (live WebRTC video on `1.2`; stills through backend) |
 | `xai` | `XAI_API_KEY` | `grok-voice-latest` | no |
 
 `OPTICNERVE_REALTIME_MODEL` and `OPTICNERVE_REALTIME_VOICE` (or `--model`, `--voice`) pick another
@@ -503,7 +503,8 @@ cancellation when the microphone can pick up the speaker. It rejects `--no-barge
 Both models can work on tools while talking. With asynchronous reasoning, the model
 does not receive the immediate body-action tools listed below.
 
-With these three models, the optional
+With these three Gemini models — and with `openai-live` `gpt-live-1.2` over `--transport webrtc`
+(`uv sync --inexact --extra webrtc`) — the optional
 `--proactive-vision` flag on `live` and `realtime` shares up to one current-camera
 image per second while image sharing is enabled, only during an open conversation.
 It can offer useful observations without a new spoken request. It reuses the normal
@@ -513,12 +514,12 @@ limits. Images and additional replies increase provider usage. This opt-in is
 incompatible with `live --mute` and `live --discreet`.
 
 Jibwing's Android **Pocket visual coaching** switch uses this loop with filming
-instructions. Duplex can keep observing while talking. Synthetic speech reached
-both new providers, and both returned tool calls for a delayed local check.
-In three separate trials with simulated cameras, Duplex skipped the requested
+instructions. Both Gemini Live Duplex 1 and GPT-Live 1.2 (WebRTC) can keep observing while
+talking. Synthetic speech reached both new Gemini providers, and both returned tool calls for a
+delayed local check. In three separate trials with simulated cameras, Duplex skipped the requested
 camera action. Check camera state before relying on a spoken answer. A greeting
 and a requested camera result followed by its image remain unverified on Duplex.
-The new voices still need attended camera, audio and recording tests.
+The new Gemini and GPT-Live 1.2 video paths still need attended camera, audio and recording tests.
 
 `gemini-3.8-live-extended-thinking` reasons in the background before it answers (`OPTICNERVE_REALTIME_THINKING`
 `low`, `medium` or `high`); it only takes non-blocking functions, and each result starts
@@ -526,31 +527,43 @@ another reply, so it gets no body-action tools (`express`, `gesture`, `move`, `p
 in `live` the head nods and tilts by itself while it speaks. A persona's `realtime_voices`
 (`persona.json`) gives the voice per provider when `OPTICNERVE_REALTIME_VOICE` is empty.
 
-`openai-live` is OpenAI's GPT-Live (`gpt-live-1.1`), a different API from OpenAI Realtime:
+`openai-live` is OpenAI's GPT-Live (`gpt-live-1.2` by default; `gpt-live-1.1` remains available via
+`--model gpt-live-1.1`), a different API from OpenAI Realtime:
 a full-duplex voice with natural, steady accents that talks and listens, and hands
-everything else to a backend model (`OPTICNERVE_REALTIME_BACKEND_MODEL`, default `gpt-6-luna`,
+tool execution and web search to a backend model (`OPTICNERVE_REALTIME_BACKEND_MODEL`, default `gpt-6-luna`,
 low reasoning effort). The backend gets the pet's tools and searches the web itself; the
 voice gets the same instructions plus a delegation policy naming what the backend can do,
 and says its answers: it says at once that it is looking or searching, and the result a few
-seconds later. The voice cannot see: pictures (`look`, the first picture of a
-conversation) go to the backend. Each tool round trip goes through the backend, so the
+seconds later. Over WebSocket (or on `gpt-live-1.1`), the voice cannot see and pictures (`look`,
+the first picture of a conversation) go through the backend. Over WebRTC with `gpt-live-1.2` and
+`--proactive-vision` (or Jibwing's **Pocket visual coaching**), the live voice itself receives a
+low-rate (~1 fps) H.264 video stream directly while image sharing is allowed, while explicit stills
+and camera actions continue through the backend tool runner with existing privacy, PIN and recording
+guards. Each tool round trip goes through the backend, so the
 voice gets no body-action tools and in `live` the head nods and tilts by itself while it
 speaks, as with extended thinking. Its audio is one continuous stream with no end of turn,
 so the bridge cuts it into spoken stretches by level (silence dropped, a stretch ends
-after half a second of quiet) and the half duplex and barge-in work as with the others; it
+after half a second of quiet) and half duplex or `aec-nvidia` barge-in work as configured; it
 has no reply to cancel, so after a barge-in the rest of that stretch is dropped and the
-voice yields once it hears the person. It is billed by the minute (`$0.05` a minute
-active, checked 2026-11-19) plus the backend's tokens (about 10,000 per delegation, as
+voice yields once it hears the person. Set `OPTICNERVE_REALTIME_SPEECH_EAGERNESS` (or
+`--speech-eagerness low|medium|high`, empty for the server default) at startup to control how
+readily GPT-Live starts replying during pauses. It is billed by the minute (`$0.05` a minute
+active audio-only, `$0.07` a minute active with live video, `$0.02` a minute in standby, checked
+2026-12-18) plus the backend's tokens when delegated (about 10,000 per delegation, as
 the backend gets the whole persona and memory). Its voices include `marin` (the default),
-`cedar`, `quartz`, `vesper` and others.
+`cedar`, `quartz`, `vesper`, and Spanish (Spain) voices `senda` and `lino`.
 
-For a single conversation, `realtime --provider openai-live --transport webrtc`
-negotiates audio over WebRTC. The default transport is `websocket`. Set
-`OPTICNERVE_REALTIME_TRANSPORT` in the bridge home to change the default for `realtime`.
-The always-on pet (`live`) uses WebSocket.
+Both `realtime` and `live` accept `--provider openai-live --transport webrtc` (or
+`OPTICNERVE_REALTIME_TRANSPORT=webrtc`; the default is `websocket`), which negotiates audio —
+and, on `gpt-live-1.2` with `--proactive-vision`, live video — over WebRTC
+(`uv sync --inexact --extra webrtc`). In Jibwing, selecting **GPT-Live 1.2** with
+**Pocket visual coaching** selects WebRTC automatically when the `webrtc` extra is installed.
+Bounded synthetic API probes verified `gpt-live-1.2` WebSocket (`speech_eagerness`, `senda`,
+`session.close`) and WebRTC live H.264 video with direct visual replies without delegation;
+physical camera, microphone/speaker, `aec-nvidia` acoustics and recording trials remain pending.
 
-To enable GPT-Live standby, set `OPTICNERVE_REALTIME_STANDBY_SECONDS=15` (5–60 whole
-seconds, empty turns it off). The server pauses inference after the configured
+To enable GPT-Live standby on `realtime` over WebRTC, set `OPTICNERVE_REALTIME_STANDBY_SECONDS=15`
+(5–60 whole seconds, empty turns it off; `live` leaves standby off). The server pauses inference after the configured
 time without an input or output transcript. The microphone
 continues streaming. Speech, including background conversation, can wake the same
 session with its history. `OPTICNERVE_REALTIME_WAKE_THRESHOLD` sets how much evidence of

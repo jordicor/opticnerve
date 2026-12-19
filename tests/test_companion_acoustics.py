@@ -309,6 +309,7 @@ class PrivacyTests(AsyncTestCase):
                 gate="always",
                 echo_cancelled=True,
             )
+            session._provider_connected = True
             check._discard_until = time.monotonic()
             sample, subsequent = tone(seconds=0.1), tone(amplitude=0.2, seconds=0.1)
             session._chunks.put_nowait((check._discard_until - 0.1, sample, 0.07))

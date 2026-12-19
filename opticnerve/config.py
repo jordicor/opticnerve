@@ -34,6 +34,7 @@ REALTIME_PROVIDERS = ("gemini", "openai", "openai-live", "xai", "elevenlabs")
 # The image models that draw the companion's suggestion pictures (show_suggestion); off leaves the tool out.
 SUGGESTION_PROVIDERS = ("off", "gemini", "openai", "elevenlabs")
 REALTIME_TRANSPORTS = ("websocket", "webrtc")
+REALTIME_SPEECH_EAGERNESS = ("low", "medium", "high")
 # The Responses model GPT-Live hands tools and pictures to (openai-live).
 DEFAULT_REALTIME_BACKEND_MODEL = "gpt-6-luna"
 QUIET_HOURS_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$")
@@ -468,6 +469,7 @@ class Config:
     # Who draws the companion's suggestion pictures (SUGGESTION_PROVIDERS) and with which model (empty: its default).
     suggestion_provider: str = "off"
     suggestion_model: str = ""
+    realtime_speech_eagerness: str = ""
     # Explicit language choices, with product defaults filled in by its launcher.
     elevenlabs_voice_ids: Dict[str, str] = field(default_factory=dict)
     panorama: bool = True
@@ -566,6 +568,7 @@ class Config:
             realtime_thinking=os.getenv("OPTICNERVE_REALTIME_THINKING", "").strip().lower(),
             realtime_backend_model=os.getenv("OPTICNERVE_REALTIME_BACKEND_MODEL", "").strip() or DEFAULT_REALTIME_BACKEND_MODEL,
             realtime_transport=env_choice("OPTICNERVE_REALTIME_TRANSPORT", "websocket", REALTIME_TRANSPORTS),
+            realtime_speech_eagerness=env_choice("OPTICNERVE_REALTIME_SPEECH_EAGERNESS", "", ("", *REALTIME_SPEECH_EAGERNESS)),
             # Ranges and combinations are checked by realtime.create_provider, where the transport is known.
             realtime_standby_seconds=env_optional_int("OPTICNERVE_REALTIME_STANDBY_SECONDS"),
             realtime_wake_threshold=env_optional_float("OPTICNERVE_REALTIME_WAKE_THRESHOLD"),

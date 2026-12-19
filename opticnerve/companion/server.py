@@ -15,6 +15,7 @@ from contextlib import AsyncExitStack, suppress
 from dataclasses import replace
 from http import HTTPStatus
 from importlib.resources import files
+from importlib.util import find_spec
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,8 +26,9 @@ from ..image_edit import image_editor
 from ..launcher import cli_name
 from ..live import VOICE_VOLUME_FILE, VoiceVolume
 from ..paths import camera_runtime_file
-from ..realtime import VisionState, create_provider
+from ..realtime import VisionState, create_provider, require_proactive_video
 from ..realtime.gemini import DEFAULT_GEMINI_MODEL, GEMINI_LIVE_1, GEMINI_LIVE_DUPLEX_1, PROACTIVE_VIDEO_MODELS
+from ..realtime.openai_live import DEFAULT_LIVE_MODEL, GPT_LIVE_1_1, GPT_LIVE_1_2, supports_live_video
 from ..realtime.session import RealtimeSession
 from ..security import mask_secret
 from ..spoken_languages import AUTO, LANGUAGES, configured
@@ -147,11 +149,13 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
     Agent), then for an agent its vendor (Claude, GPT...) and model. The configured one comes first (the phone's
     default), then the live voices whose keys exist, then ``agent_llms`` (elevenlabs.agent_llms)."""
     from ..realtime.elevenlabs import DEFAULT_LLM, llm_label, llm_vendor
-    from ..realtime.openai_live import DEFAULT_LIVE_MODEL
 
+    allow_images = config.share_images
+    webrtc_video = find_spec("aiortc") is not None and find_spec("av") is not None
     brains: list[dict] = []
 
     def add(provider: str, model: str, vision: bool):
+        vision = vision and allow_images
         if provider == "elevenlabs":
             family, vendor, choice, label = "ElevenLabs Agent", llm_vendor(model), llm_label(model, False), llm_label(model)
         else:
@@ -166,6 +170,13 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
         elif provider == "gemini" and model == GEMINI_LIVE_DUPLEX_1:
             label, detail = "Gemini Live Duplex 1", "Continuous voice, optimized for English. May skip camera actions."
             choice = f"{label} (continuous, best in English)"
+        elif provider == "openai-live" and model == GPT_LIVE_1_2:
+            label = "GPT-Live 1.2"
+            detail = "Full-duplex voice and live video" if (webrtc_video and allow_images) else "Full-duplex voice"
+            choice = f"{label} (full-duplex)"
+        elif provider == "openai-live" and model == GPT_LIVE_1_1:
+            label, detail = "GPT-Live 1.1", "Full-duplex voice"
+            choice = f"{label} (full-duplex)"
         brain = {
             "id": f"{provider}:{model}",
             "provider": provider,
@@ -176,7 +187,11 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
             "label": label,
             "detail": detail,
             "vision": vision,
-            "proactive_video": provider == "gemini" and model in (*PROACTIVE_VIDEO_MODELS, GEMINI_LIVE_DUPLEX_1),
+            "proactive_video": allow_images
+            and (
+                (provider == "gemini" and model in (*PROACTIVE_VIDEO_MODELS, GEMINI_LIVE_DUPLEX_1))
+                or (provider == "openai-live" and supports_live_video(model) and webrtc_video)
+            ),
         }
         if brain["id"] not in {known["id"] for known in brains}:
             brains.append(brain)
@@ -195,7 +210,8 @@ def companion_brains(config: Config, agent_llms: list[dict]) -> list[dict]:
         add("gemini", GEMINI_LIVE_1, True)
         add("gemini", GEMINI_LIVE_DUPLEX_1, True)
     if config.openai_api_key:
-        add("openai-live", DEFAULT_LIVE_MODEL, True)
+        add("openai-live", GPT_LIVE_1_2, True)
+        add("openai-live", GPT_LIVE_1_1, True)
     for llm in agent_llms:
         add("elevenlabs", llm["llm"], llm["vision"])
     return brains
@@ -258,7 +274,7 @@ class CompanionServer:
         self.idle_timeout = idle_timeout
         self._active = False
 
-    def _provider(self, vision, brain, language):
+    def _provider(self, vision, brain, language, *, coaching: bool = False):
         """``language``: AUTO or a spoken_languages code, the language the conversation is held in."""
         config = self.config
         # Thinking belongs to the configured model. A different Gemini choice uses its own default.
@@ -268,6 +284,13 @@ class CompanionServer:
             and (config.realtime_provider != "gemini" or brain["model"] != (config.realtime_model or DEFAULT_GEMINI_MODEL))
         ):
             config = replace(config, realtime_thinking="")
+        if config.realtime_speech_eagerness and brain["provider"] != self.config.realtime_provider:
+            config = replace(config, realtime_speech_eagerness="")
+        transport = (
+            "webrtc"
+            if coaching and brain["provider"] == "openai-live" and supports_live_video(brain["model"])
+            else (self.config.realtime_transport if brain["provider"] == self.config.realtime_provider else "websocket")
+        )
         provider = create_provider(
             config,
             brain["provider"],
@@ -276,7 +299,7 @@ class CompanionServer:
             voice=self.config.realtime_voice if brain["provider"] == self.config.realtime_provider else "",
             vision=vision,
             telephone=False,
-            transport=self.config.realtime_transport if brain["provider"] == self.config.realtime_provider else "websocket",
+            transport=transport,
             language=AUTO if language == AUTO else LANGUAGES[language].agent,
         )
         provider.supports_images = provider.supports_images and brain["vision"]
@@ -295,7 +318,7 @@ class CompanionServer:
 
     def _review_agent(self, reviewer):
         return create_provider(
-            self.config,
+            replace(self.config, realtime_speech_eagerness=""),
             "elevenlabs",
             model=reviewer.model,
             vision="off",
@@ -312,7 +335,14 @@ class CompanionServer:
             raise ConfigError(no_name_recognizer())
         for brain in self.brains:
             for language in (AUTO, configured(self.config.language).code):
-                self._provider("on-demand" if brain["vision"] else "off", brain, language)
+                provider = self._provider("on-demand" if brain["vision"] else "off", brain, language)
+                if brain.get("proactive_video"):
+                    coaching = (
+                        self._provider("on-demand", brain, language, coaching=True)
+                        if brain["provider"] == "openai-live"
+                        else provider
+                    )
+                    require_proactive_video(coaching)
 
     def _brain(self, identity):
         if identity is None:
@@ -512,12 +542,17 @@ class CompanionServer:
                         raise ValueError("A voice conversation is already running")
                     vision = message.get("vision", "off")
                     VisionState(vision)
+                    if not self.config.share_images and vision != "off":
+                        raise ValueError("Image sharing is disabled on this server (OPTICNERVE_SHARE_IMAGES=false)")
                     start_options.update(vision=vision, brain=self._brain(message.get("brain")))
                     coaching = message.get("pocket_coaching", False)
                     if type(coaching) is not bool:
                         raise ValueError("pocket_coaching must be a boolean")
                     if coaching and (
-                        role != "gateway" or vision != "on-demand" or not start_options["brain"].get("proactive_video", False)
+                        role != "gateway"
+                        or not self.config.share_images
+                        or vision != "on-demand"
+                        or not start_options["brain"].get("proactive_video", False)
                     ):
                         raise ValueError(
                             "Pocket visual coaching needs the Android gateway, image sharing, and a compatible model"
@@ -712,7 +747,14 @@ class CompanionServer:
                         return f"Custom instructions not accepted: {verdict.reason} Change them in the app's settings."
                 heard = preferences.language or configured(self.config.language)
                 name, attention = await unless_stopped(asyncio.to_thread(prepare_attention, self.config, heard.whisper))
-                provider = self.provider_factory(vision.mode, brain, preferences.language_code)
+                coaching = start_options["pocket_coaching"]
+
+                def make_provider():
+                    if self.provider_factory == self._provider:
+                        return self._provider(vision.mode, brain, preferences.language_code, coaching=coaching)
+                    return self.provider_factory(vision.mode, brain, preferences.language_code)
+
+                provider = make_provider()
                 mic = state["mic"] = PhoneMicrophone(provider.input_rate)
                 out = state["out"] = PhoneSpeaker(provider.output_rate, volume)
                 audio_ready.clear()
@@ -772,7 +814,7 @@ class CompanionServer:
                         name_only=True,
                         recording=recording if state["camera"].can_record else None,
                         recording_standby=recording_standby,
-                        next_provider=lambda: self.provider_factory(vision.mode, brain, preferences.language_code),
+                        next_provider=make_provider,
                         prepare=prepare,
                         max_minutes=remaining,
                         idle_timeout=self.idle_timeout,
@@ -821,7 +863,7 @@ class CompanionServer:
                         return "The conversation time limit is used up"
                     await peer.send({"type": "conversation_ended", "summary": summary})
                     # A goodbye rearms the name; a new provider holds the next conversation.
-                    provider = self.provider_factory(vision.mode, brain, preferences.language_code)
+                    provider = make_provider()
             except VoiceStopped:
                 return stopped_because["reason"]
             except Exception as exc:

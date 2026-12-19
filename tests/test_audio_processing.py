@@ -58,6 +58,266 @@ class AudioProcessingTests(unittest.TestCase):
             processing_mode("")
         with self.assertRaisesRegex(ConfigError, "requires Gemini"):
             create_processor("aec-nvidia", FakeProvider(), 1.0)
+        bad_rate = SimpleNamespace(name="openai-live", input_rate=44100, output_rate=44100)
+        with self.assertRaisesRegex(ConfigError, "8/16/24 kHz"):
+            create_processor("aec-nvidia", bad_rate, 1.0)
+        with patch("opticnerve.realtime.processing.MicrophoneProcessor") as mp:
+            create_processor("aec-nvidia", SimpleNamespace(name="openai-live", input_rate=8000, output_rate=8000), 0.6)
+            mp.assert_called_once_with(8000, 0.6, capture_rate=8000)
+        with patch("opticnerve.realtime.processing.MicrophoneProcessor") as mp:
+            create_processor("aec-nvidia", SimpleNamespace(name="openai-live", input_rate=24000, output_rate=24000), 1.0)
+            mp.assert_called_once_with(24000, 1.0, capture_rate=24000)
+
+    def test_openai_live_local_activity_barge_in_and_no_barge_in(self):
+        # 8 kHz C210 telephone stream with aec-nvidia: continuous pass + local VAD barge-in when speaking.
+        quiet_8k = bytes(320)
+        voice_8k = square(0.02, 20, 8000)
+        detector = SimpleNamespace(is_speech=lambda pcm, rate: pcm == voice_8k and rate == 8000)
+        real_import = builtins.__import__
+        with patch(
+            "builtins.__import__",
+            side_effect=lambda name, *args, **kwargs: (
+                SimpleNamespace(Vad=lambda mode: detector) if name == "webrtcvad" else real_import(name, *args, **kwargs)
+            ),
+        ):
+            provider = FakeProvider()
+            provider.name = "openai-live"
+            provider.input_rate = 8000
+            provider.output_rate = 8000
+            out = FakeOut(speaking=True, rate=8000)
+            mic = FakeMic([], rate=8000)
+            session = RealtimeSession(
+                self.config,
+                provider,
+                RecordingBody(self.config),
+                mic,
+                out,
+                local_activity=True,
+                barge_in=True,
+                gate="always",
+                log=lambda line: None,
+            )
+            self.addCleanup(session._motion_executor.shutdown, wait=True)
+            self.addCleanup(session._io_executor.shutdown, wait=True)
+            self.assertIsNotNone(session._local_speech)
+            self.assertIsNone(session._speech_activity)
+            self.assertFalse(getattr(provider, "manual_activity", False))
+            session._current_turn = "speech-1"
+
+            async def run_barge():
+                now = time.monotonic()
+                # 180 ms of speech BEFORE the pet starts speaking + 20 ms overlap must NOT false-trigger barge-in.
+                out.speaking_flag = False
+                for i in range(9):
+                    await session._send_chunk((now + i * 0.02, voice_8k, 0.0001))
+                out.speaking_flag = True
+                await session._send_chunk((now + 0.18, voice_8k, 0.0001))
+                # Quiet frames during the 900 ms VAD hangover while speaking must NOT trigger barge-in either.
+                for i in range(10):
+                    await session._send_chunk((now + 0.20 + i * 0.02, quiet_8k, 0.0))
+                self.assertTrue(session._local_speech.active)
+                self.assertEqual(out.cleared, 0)
+                self.assertEqual(session.stats["barge_ins"], 0)
+                # Sustained 200 ms of speech during the <900 ms hangover DOES trigger barge-in.
+                for i in range(10):
+                    await session._send_chunk((now + 0.40 + i * 0.02, voice_8k, 0.0001))
+                self.assertEqual(out.cleared, 1)
+                self.assertIn("speech-1", session._cancelled_turns)
+                self.assertEqual(session.stats["barge_ins"], 1)
+                # A second SpeechGate stretch arriving while the user keeps talking is also cut after 200 ms.
+                session._on_audio(RealtimeEvent(kind="audio", turn="speech-2", pcm=quiet_8k, rate=8000))
+                for i in range(10):
+                    await session._send_chunk((now + 0.60 + i * 0.02, voice_8k, 0.0001))
+                self.assertEqual(out.cleared, 2)
+                self.assertIn("speech-2", session._cancelled_turns)
+                self.assertEqual(session.stats["barge_ins"], 2)
+                # 180 ms of voice on one turn + 20 ms after a new turn begins (without prior barge-in)
+                # must NOT prematurely cancel the new turn while output stays speaking.
+                session._on_audio(RealtimeEvent(kind="audio", turn="speech-3", pcm=quiet_8k, rate=8000))
+                for i in range(9):
+                    await session._send_chunk((now + 0.80 + i * 0.02, voice_8k, 0.0001))
+                self.assertEqual(out.cleared, 2)
+                session._on_audio(RealtimeEvent(kind="audio", turn="speech-4", pcm=quiet_8k, rate=8000))
+                await session._send_chunk((now + 0.98, voice_8k, 0.0001))
+                self.assertEqual(out.cleared, 2)
+                self.assertNotIn("speech-4", session._cancelled_turns)
+                for i in range(9):
+                    await session._send_chunk((now + 1.00 + i * 0.02, voice_8k, 0.0001))
+                self.assertEqual(out.cleared, 3)
+                self.assertIn("speech-4", session._cancelled_turns)
+                self.assertEqual(session.stats["barge_ins"], 3)
+                self.assertEqual(len(provider.audio), 59)
+
+            asyncio.run(run_barge())
+
+            # Leaving REC standby resets SpeechActivity so stale 900 ms hangover does not fake post-REC speech.
+            from opticnerve.companion.recording_voice import RecordingState
+
+            clock = [time.monotonic()]
+            rec_state = RecordingState()
+            rec_state.observe(False, clock[0])
+            p_first = FakeProvider()
+            p_first.name = "openai-live"
+            p_first.input_rate = 8000
+            p_first.output_rate = 8000
+            p_second = FakeProvider()
+            p_second.name = "openai-live"
+            p_second.input_rate = 8000
+            p_second.output_rate = 8000
+            rec_mic = FakeMic([], rate=8000, end=False)
+            rec_standby = AsyncMock()
+            rec_session = RealtimeSession(
+                self.config,
+                p_first,
+                RecordingBody(self.config),
+                rec_mic,
+                FakeOut(speaking=False, rate=8000),
+                local_activity=True,
+                gate="voice",
+                attention=FakeAttention(True, True),
+                recording=rec_state,
+                recording_standby=rec_standby,
+                next_provider=lambda: p_second,
+                clock=lambda: clock[0],
+                log=lambda line: None,
+            )
+
+            async def run_rec_standby_reset():
+                with (
+                    patch("opticnerve.realtime.session.TICK_SECONDS", 0.01),
+                    patch("opticnerve.realtime.session.PUMP_POLL_SECONDS", 0.01),
+                ):
+                    task = asyncio.create_task(rec_session.run())
+                    try:
+                        async with asyncio.timeout(2):
+                            while not rec_session.waiting:
+                                await asyncio.sleep(0.005)
+                        # Open via real voice gate (leaving _local_speech active in its 900 ms hangover).
+                        base = rec_state.changed_at + 0.05
+                        for i in range(10):
+                            rec_mic.queue.put((base + i * 0.02, voice_8k, 0.02))
+                        async with asyncio.timeout(2):
+                            while rec_session._connected_at is None or len(p_first.audio) < 10:
+                                await asyncio.sleep(0.005)
+                        self.assertTrue(rec_session._local_speech.active)
+                        # Advance clock so the first segment records connected time, then start REC into standby.
+                        clock[0] += 5.0
+                        rec_state.observe(True, clock[0])
+                        async with asyncio.timeout(2):
+                            while rec_standby.await_count == 0:
+                                await asyncio.sleep(0.005)
+                        clock[0] += 1.0
+                        rec_state.observe(False, clock[0])
+                        # Silent chunk triggers recording_stopped reconnect without voice.
+                        after_rec = rec_state.changed_at + 0.05
+                        rec_mic.queue.put((after_rec, quiet_8k, 0.0))
+                        async with asyncio.timeout(2):
+                            while rec_session.provider is not p_second or rec_session._connected_at is None:
+                                await asyncio.sleep(0.005)
+                        self.assertFalse(rec_session._local_speech.active)
+                        self.assertTrue(rec_session._fresh_voice_required)
+                        self.assertTrue(rec_session._awaiting_post_rec_speech)
+                        rec_mic.queue.put((after_rec + 0.02, quiet_8k, 0.0))
+                        async with asyncio.timeout(2):
+                            while len(p_second.audio) < 2:
+                                await asyncio.sleep(0.005)
+                        self.assertTrue(rec_session._fresh_voice_required)
+                        self.assertTrue(rec_session._awaiting_post_rec_speech)
+                    finally:
+                        rec_session.request_stop()
+                        await asyncio.wait_for(task, 2)
+
+            asyncio.run(run_rec_standby_reset())
+
+            # --no-barge-in mutes to silence while speaking, then resumes passing cleaned speech when silent.
+            provider2 = FakeProvider()
+            provider2.name = "openai-live"
+            provider2.input_rate = 8000
+            provider2.output_rate = 8000
+            out2 = FakeOut(speaking=True, rate=8000)
+            session2 = RealtimeSession(
+                self.config,
+                provider2,
+                RecordingBody(self.config),
+                FakeMic([], rate=8000),
+                out2,
+                local_activity=True,
+                barge_in=False,
+                gate="always",
+                log=lambda line: None,
+            )
+            self.addCleanup(session2._motion_executor.shutdown, wait=True)
+            self.addCleanup(session2._io_executor.shutdown, wait=True)
+
+            async def run_no_barge():
+                now = time.monotonic()
+                for i in range(12):
+                    await session2._send_chunk((now + i * 0.02, voice_8k, 0.02))
+                self.assertEqual(out2.cleared, 0)
+                self.assertEqual(provider2.audio, [quiet_8k] * 12)
+                out2.speaking_flag = False
+                await session2._send_chunk((now + 0.3, voice_8k, 0.02))
+                self.assertEqual(provider2.audio[-1], voice_8k)
+
+            asyncio.run(run_no_barge())
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy") and importlib.util.find_spec("av"), "requires audio-processing extras")
+    def test_microphone_processor_and_vad_resample_exact_20ms_frames_for_8k_and_24k(self):
+        import numpy as np
+
+        from opticnerve.body import AudioStream
+        from opticnerve.realtime.processing import MicrophoneProcessor
+
+        seen_rates = []
+        detector = SimpleNamespace(
+            is_speech=lambda pcm, rate: seen_rates.append((len(pcm), rate)) or (np.max(np.abs(np.frombuffer(pcm, "<i2"))) > 500)
+        )
+        native_aec = SimpleNamespace(EchoCanceller=lambda **kwargs: SimpleNamespace(process=lambda near, far: near))
+        real_import = builtins.__import__
+        fake_denoiser = SimpleNamespace(process=lambda pcm: pcm, close=lambda: None)
+
+        def fake_import(name, *args, **kwargs):
+            if name == "webrtcvad":
+                return SimpleNamespace(Vad=lambda mode: detector)
+            if name == "pywebrtc_audio":
+                return native_aec
+            return real_import(name, *args, **kwargs)
+
+        with (
+            patch("builtins.__import__", side_effect=fake_import),
+            patch("opticnerve.realtime.processing.NvidiaDenoiser", return_value=fake_denoiser),
+        ):
+            for rate in (8000, 24000):
+                proc = MicrophoneProcessor(rate, 0.8, capture_rate=rate)
+                self.assertEqual(proc.capture_rate, rate)
+                samples_per_frame = rate // 50
+                expected_bytes = samples_per_frame * 2
+                # Speech-band 440 Hz tone (not Nyquist fs/2) should survive 8<->16 and 24<->16 anti-aliasing cleanly.
+                t = np.arange(samples_per_frame, dtype=np.float64) / rate
+                for idx in range(50):
+                    phase = idx * 0.02
+                    wave = np.rint(np.sin(2.0 * np.pi * 440.0 * (t + phase)) * 4000.0).astype("<i2").tobytes()
+                    out = proc.capture(wave, 10.0 + phase)
+                    self.assertEqual(len(out), expected_bytes)
+                self.assertGreater(int(np.max(np.abs(np.frombuffer(out, "<i2")))), 2500)
+
+            # 24 kHz SpeechActivity resamples 20 ms chunks to 16 kHz for webrtcvad.
+            seen_rates.clear()
+            vad24 = SpeechActivity(24000)
+            t24 = np.arange(480, dtype=np.float64) / 24000
+            quiet24 = bytes(960)
+            changes = [
+                vad24.feed(np.rint(np.sin(2.0 * np.pi * 440.0 * (t24 + idx * 0.02)) * 4000.0).astype("<i2").tobytes())
+                for idx in range(10)
+            ]
+            self.assertEqual(changes[-1], "start")
+            self.assertTrue(all(item == (640, 16000) for item in seen_rates))
+            end_changes = [vad24.feed(quiet24) for _ in range(46)]
+            self.assertIn("end", end_changes)
+
+            # AudioStream rejects mismatched processor capture_rate before starting FFmpeg.
+            with self.assertRaisesRegex(ConfigError, "8000 Hz audio in 20 ms chunks"):
+                AudioStream(self.config, sample_rate=16000, chunk_ms=20, processor=SimpleNamespace(capture_rate=8000))
 
     def test_clean_speech_opens_gate_without_a_volume_threshold_and_keeps_preroll(self):
         gate = VoiceGate(16000, speech_activity=SpeechActivity())

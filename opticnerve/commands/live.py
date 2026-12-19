@@ -13,7 +13,15 @@ from datetime import timedelta
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
 
 from .. import paths, pin
-from ..config import REALTIME_PROVIDERS, Config, camera_place, camera_places, load_camera_profiles
+from ..config import (
+    REALTIME_PROVIDERS,
+    REALTIME_SPEECH_EAGERNESS,
+    REALTIME_TRANSPORTS,
+    Config,
+    camera_place,
+    camera_places,
+    load_camera_profiles,
+)
 from ..errors import ConfigError
 from ..launcher import cli_name
 from ..media import parse_media_source
@@ -63,8 +71,10 @@ MUTED_AUDIO_RATE = 16000
 # What only conversations use, refused with --mute.
 CONVERSATION_FLAGS = (
     ("provider", "--provider"),
+    ("transport", "--transport"),
     ("model", "--model"),
     ("voice", "--voice"),
+    ("speech_eagerness", "--speech-eagerness"),
     ("max_minutes", "--max-minutes"),
     ("speaker_stream", "--speaker-stream"),
 )
@@ -211,6 +221,8 @@ class LiveCamera:
             self.probe = self.make_provider()
             check_barge_in(self.probe, args.no_barge_in)
             if args.proactive_vision:
+                if not config.share_images:
+                    raise ConfigError("The owner turned image sharing off. Drop --proactive-vision.")
                 from ..pet.senses import require_vision
 
                 require_proactive_video(self.probe)
@@ -314,6 +326,8 @@ class LiveCamera:
             voice=self.args.voice or self.config.realtime_voice,
             vision=self.vision.mode,
             telephone=True,
+            transport=self.args.transport or self.config.realtime_transport,
+            speech_eagerness=self.args.speech_eagerness or "",
         )
 
     def open(self, stack: ExitStack) -> None:
@@ -900,7 +914,8 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
         if args.discreet:
             raise ConfigError("--mute is already silent and holds no conversations: drop --discreet")
     else:
-        require_websockets_connect()
+        if (args.transport or config.realtime_transport) == "websocket":
+            require_websockets_connect()
     if args.discreet and args.greet:
         raise ConfigError("--greet makes the pet speak first: a discreet pet only speaks when someone talks to it")
     if args.discreet and args.proactive_vision:
@@ -916,16 +931,41 @@ def cmd_live(config: Config, args: argparse.Namespace) -> int:
     args.keep_sounds = args.keep_sounds or configs[0].keep_sounds
     args.no_house_scan = args.no_house_scan or not configs[0].panorama
     if not configs[0].share_images:
+        if args.proactive_vision:
+            raise ConfigError("The owner turned image sharing off. Drop --proactive-vision.")
         args.vision = "off"
+    if not args.mute:
+        from ..realtime import create_provider, require_proactive_video
+
+        for cfg in configs:
+            transport = args.transport or cfg.realtime_transport
+            if transport == "websocket":
+                require_websockets_connect()
+            probe = create_provider(
+                cfg,
+                args.provider or cfg.realtime_provider,
+                model=args.model or cfg.realtime_model,
+                voice=args.voice or cfg.realtime_voice,
+                vision=args.vision,
+                telephone=True,
+                transport=transport,
+                speech_eagerness=args.speech_eagerness or "",
+            )
+            check_barge_in(probe, args.no_barge_in)
+            if args.proactive_vision:
+                if not cfg.share_images:
+                    raise ConfigError("The owner turned image sharing off. Drop --proactive-vision.")
+                require_proactive_video(probe)
     if args.mind == "off" and args.greet:
         raise ConfigError("--greet needs --mind: the inner mind looks for the person before the pet talks")
     if args.no_faces and args.open_on == "attention":
         raise ConfigError("--open-on attention needs faces (someone facing the camera): drop --no-faces or use --open-on voice")
-    mind_brain = None
-    if args.mind != "off":
+    if args.proactive_vision or args.mind != "off":
         from ..pet.senses import require_vision
 
         require_vision()
+    mind_brain = None
+    if args.mind != "off":
         if args.mind == "chatgpt" and not args.no_house_scan and not args.no_faces:
             from ..models import model_path
 
@@ -1148,10 +1188,22 @@ def register(sub: Any) -> None:
         help="Defaults to OPTICNERVE_REALTIME_PROVIDER, then gemini.",
     )
     live_p.add_argument(
+        "--transport",
+        choices=REALTIME_TRANSPORTS,
+        default=None,
+        help="Defaults to OPTICNERVE_REALTIME_TRANSPORT or websocket. WebRTC requires openai-live.",
+    )
+    live_p.add_argument(
         "--model", default=None, help="Provider model. Defaults to OPTICNERVE_REALTIME_MODEL, then the provider default."
     )
     live_p.add_argument(
         "--voice", default=None, help="Provider voice. Defaults to OPTICNERVE_REALTIME_VOICE, then the provider default."
+    )
+    live_p.add_argument(
+        "--speech-eagerness",
+        choices=REALTIME_SPEECH_EAGERNESS,
+        default=None,
+        help="GPT-Live reply timing during pauses (low, medium, high). Requires --provider openai-live.",
     )
     live_p.add_argument(
         "--vision",

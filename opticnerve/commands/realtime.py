@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import Any
 
-from ..config import REALTIME_PROVIDERS, REALTIME_TRANSPORTS, Config
+from ..config import REALTIME_PROVIDERS, REALTIME_SPEECH_EAGERNESS, REALTIME_TRANSPORTS, Config
 from ..errors import ConfigError
 from ..launcher import cli_name
 from ..proc import print_json
@@ -29,9 +29,9 @@ def add_proactive_vision_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--proactive-vision",
         action="store_true",
-        help="Opt in to visual observations with Gemini Live 1, Gemini Live Duplex 1, or Gemini 4 Live. Send up to one camera "
-        "image per second while image sharing is on and allow useful unprompted comments. Uses more AI data. Quiet time "
-        "does not end an active observation session; session and daily limits still apply.",
+        help="Opt in to visual observations with Gemini Live 1, Gemini Live Duplex 1, Gemini 4 Live, or OpenAI GPT-Live 1.2 "
+        "over WebRTC. Send up to one camera image per second while image sharing is on and allow useful unprompted comments. "
+        "Uses more AI data. Quiet time does not end an active observation session; session and daily limits still apply.",
     )
 
 
@@ -96,6 +96,7 @@ def cmd_realtime(config: Config, args: argparse.Namespace) -> int:
         transport=transport,
         standby_seconds=config.realtime_standby_seconds,
         wake_threshold=config.realtime_wake_threshold,
+        speech_eagerness=args.speech_eagerness or "",
     )
     check_barge_in(provider, args.no_barge_in)
     if args.proactive_vision:
@@ -228,6 +229,12 @@ def register(sub: Any) -> None:
     )
     realtime_p.add_argument(
         "--voice", default=None, help="Provider voice name. Defaults to OPTICNERVE_REALTIME_VOICE, then the provider default."
+    )
+    realtime_p.add_argument(
+        "--speech-eagerness",
+        choices=REALTIME_SPEECH_EAGERNESS,
+        default=None,
+        help="GPT-Live reply timing during pauses (low, medium, high). Requires --provider openai-live.",
     )
     realtime_p.add_argument(
         "--gate",

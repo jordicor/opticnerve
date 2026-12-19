@@ -60,10 +60,10 @@ Subject regions are model-selected boxes, not person identification.
 
 Settings, voice authorization, phone views and Pocket coaching require APK and server builds of the same protocol.
 
-### Gemini Live and Pocket visual coaching
+### Gemini Live, OpenAI Live and Pocket visual coaching
 
 Before starting a conversation, open **Voice brain** on Android and choose
-**Gemini Live**. The server lists its configured model first and the app remembers
+**Gemini Live** or **OpenAI Live**. The server lists its configured model first and the app remembers
 your selection. Changing models in the app leaves the server configuration intact.
 
 | Voice brain choice | When to choose it |
@@ -71,36 +71,48 @@ your selection. Changing models in the app leaves the server configuration intac
 | Gemini 4 Live | Fast turns. The default when Gemini has no configured model. |
 | Gemini Live 1 | Turn-based speech in more than 70 languages, with optional reasoning. |
 | Gemini Live Duplex 1 | Continuous conversation optimized for English. It can keep listening through its replies and may skip camera actions. |
+| GPT-Live 1.2 (OpenAI Live) | Full-duplex voice, plus optional live WebRTC video for Pocket visual coaching when the server environment includes the `webrtc` extra (`jibwing[webrtc]` with `uv tool install`, or `uv sync --inexact --extra webrtc` from source). The default when OpenAI Live has no configured model. |
+| GPT-Live 1.1 (OpenAI Live) | Full-duplex voice with on-demand stills through its backend model. |
 
-The configured model keeps its `OPTICNERVE_REALTIME_THINKING` setting. A different
+The configured Gemini model keeps its `OPTICNERVE_REALTIME_THINKING` setting. A different
 Gemini model selected in the app uses its own default. See the [voice settings](brains.md).
 
 **Check the camera state on screen.** In three trials using synthetic speech
-and simulated cameras, Duplex did not call the requested camera tool. An initial
+and simulated cameras, Gemini Live Duplex 1 did not call the requested camera tool. An initial
 image reached the provider. An opening greeting and the tool result followed by
-its image remain unverified with Duplex. The new Gemini models still need
-physical recording and acoustic tests.
+its image remain unverified with Duplex. For GPT-Live 1.2, a bounded synthetic API probe
+verified WebSocket and live H.264 WebRTC video replies, and mocked-peer gateway tests verified
+recording parity. The new Gemini and GPT-Live 1.2 models still need physical recording and
+acoustic tests on a real Pocket and phone.
 
-For any of these three models, enable **Share camera views**, then opt into
-**Pocket visual coaching** before starting the conversation. After
-you call the companion's name, it receives up to one Pocket preview image per second
-and may offer short framing tips when the scene changes. Periodic images and extra
-replies can increase Gemini usage. Native ActiveTrack still handles ongoing tracking.
+For any of the three Gemini Live models — or for **GPT-Live 1.2** when the server has the
+`webrtc` extra installed and `OPTICNERVE_SHARE_IMAGES` is enabled — enable **Share camera views**,
+then opt into **Pocket visual coaching** before starting the conversation. After
+you call the companion's name, it observes the Pocket's view at up to one frame per second
+(periodic stills on Gemini Live, or a live H.264 video stream over WebRTC on GPT-Live 1.2)
+and may offer short framing tips when the scene changes. With **GPT-Live 1.2** and coaching on,
+the server selects WebRTC automatically; audio-only conversations keep the configured transport.
+Periodic images, live video and extra replies increase provider usage (OpenAI bills GPT-Live 1.2
+at `$0.07/min` while sharing video vs `$0.05/min` audio-only, checked 2026-12-18). Native
+ActiveTrack still handles ongoing tracking.
 
 Coaching pauses while tools run, a spoken confirmation or tracking view is pending,
-an explicit glance awaits its response, recording is active, image sharing is off,
+an explicit glance awaits its response (on Gemini Live), recording is active, image sharing is off,
 or the phone is the default AI view. During speech playback, Gemini 4 Live and
-Gemini Live 1 pause coaching while Duplex can continue. Returning to Pocket resumes it. Phone glances,
-settings, histograms, maps, tracking and recording keep their existing behavior.
-Only the Pocket preview is observed periodically; phone cameras remain on demand.
-The model is instructed to offer advice, not treat observations as requests to act.
-Headset, code and authorization-window checks still run in the existing command path.
+Gemini Live 1 pause coaching while Gemini Live Duplex 1 and GPT-Live 1.2 can continue. Returning
+to Pocket resumes it. During Pocket microSD recording, GPT-Live 1.2 stops live video immediately
+and handles named recording requests over audio-only connections (no video track), restoring live
+video coaching when recording stops. Phone glances, settings, histograms, maps, tracking and
+recording keep their existing behavior. Only the Pocket preview is observed continuously; phone
+cameras remain on demand. The model is instructed to offer advice, not treat observations as
+requests to act. Headset, code and authorization-window checks still run in the existing command
+path. Server-wide `OPTICNERVE_SHARE_IMAGES=false` disables both image sharing and coaching.
 
 Quiet coaching stays open while Pocket image sharing is enabled, bounded by the
 existing conversation and daily time budgets. End conversation stops observation
 without disconnecting the Pocket or stopping an existing recording. A failed
 capture ends the voice with an error; it does not silently switch cameras or models.
-Gemini session resumption retains the proactive-video setup.
+Gemini session resumption and GPT-Live session renewal retain the active coaching setup when still permitted.
 
 ### Phone camera views
 

@@ -187,22 +187,27 @@ lista para la siguiente voz.
 Gemini usa el modelo configurado o, en su defecto, `gemini-4-live`. Prueba
 `live --provider gemini --model gemini-live-1` para hablar por turnos en más de
 70 idiomas. Elige `--model gemini-live-duplex-1` para conversación continua
-optimizada para inglés. La [Pocket 3 por USB](pocket3.md) usa su propio micrófono
-y un altavoz Tapo aparte. Cambiar de voz no añade al modo webcam USB los
+optimizada para inglés. Para la voz full-duplex de OpenAI, usa `live --provider openai-live`
+(`gpt-live-1.2` por defecto; añade `--speech-eagerness low|medium|high` para ajustar cuándo
+empieza a responder en pausas, o `--transport webrtc --proactive-vision` con
+`uv sync --inexact --extra webrtc` para observación con vídeo en directo). La [Pocket 3 por USB](pocket3.md)
+usa su propio micrófono y un altavoz Tapo aparte. Cambiar de voz no añade al modo webcam USB los
 [controles de grabación por Wi-Fi](companion.md).
 
-Con cualquiera de los tres modelos, añade `--proactive-vision` para permitir
-observaciones a partir de hasta una imagen por segundo de la cámara actual
-durante la conversación. Duplex puede seguir observando mientras habla.
-Desactivar las imágenes pausa la observación. Mientras observa, el silencio no
+Con cualquiera de los tres modelos de Gemini Live — o con `openai-live` `gpt-live-1.2` por
+`--transport webrtc` — añade `--proactive-vision` para permitir
+observaciones a partir de hasta un fotograma por segundo de la cámara actual
+durante la conversación. Tanto Duplex como GPT-Live 1.2 (WebRTC) pueden seguir observando
+mientras hablan. Desactivar las imágenes pausa la observación. Mientras observa, el silencio no
 cierra la conversación. Se mantienen el límite por sesión y el diario, así que
 el consumo puede ser mayor. No activa el modo guardián ni los juegos y no se
 puede combinar con `--mute` o `--discreet`.
 
 Comprueba el estado de la cámara antes de fiarte de una respuesta hablada. En tres
-pruebas con cámaras simuladas, Duplex omitió la acción solicitada. El proveedor
-aceptó la imagen inicial. Quedan por verificar el saludo de apertura, el envío
-del resultado de la herramienta seguido de su imagen y la acústica en equipos reales.
+pruebas con cámaras simuladas, Gemini Live Duplex 1 omitió la acción solicitada. El proveedor
+aceptó la imagen inicial. Para GPT-Live 1.2 se verificaron por sonda sintética WebSocket y
+vídeo H.264 en directo por WebRTC; siguen pendientes las pruebas atendidas de cámara, acústica
+y grabación en equipos reales tanto para los nuevos modelos de Gemini como para GPT-Live 1.2.
 
 - El audio de la sala solo va al proveedor durante una conversación, que se abre al oír
   una voz en local. Límites de gasto: `OPTICNERVE_REALTIME_MAX_MINUTES` por conversación y
@@ -427,8 +432,11 @@ y ejecuta `probe-echo` una vez con la cámara para que sepa cuánto eco tiene.
 
 Gemini Live Duplex 1 mantiene las mismas comprobaciones locales de apertura. Mientras
 conversáis recibe audio continuo, incluso al hablar, y decide cuándo ceder la
-palabra. Rechaza `--no-barge-in`. En Windows con una RTX y el SDK de NVIDIA
-instalado, `--audio-processing aec-nvidia` permite reducir el eco y el ruido.
+palabra. Rechaza `--no-barge-in`. En Windows con una GPU NVIDIA RTX y el SDK de NVIDIA
+Audio Effects instalado, `--audio-processing aec-nvidia` reduce el eco y el ruido tanto en
+Gemini (16 kHz) como en OpenAI GPT-Live (`openai-live`, remuestreado a 8/16/24 kHz con
+interrupción local por VAD y silencio al hablar si pasas `--no-barge-in`; la acústica física
+de C210 con GPT-Live + `aec-nvidia` está pendiente de prueba real).
 Sin cancelación de eco, usa auriculares o aísla el micrófono del altavoz.
 El control semidúplex de otros modelos no cancela el eco.
 

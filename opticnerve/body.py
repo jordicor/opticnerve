@@ -618,8 +618,12 @@ class AudioStream(_FfmpegStream):
             raise ConfigError(f"Audio buffer must be in (0, 600] seconds; got {buffer_seconds}")
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
-        if processor is not None and (sample_rate != 16000 or chunk_ms != 20):
-            raise ConfigError("Microphone cleanup requires 16 kHz audio in 20 ms chunks")
+        if processor is not None:
+            expected = getattr(processor, "capture_rate", 16000)
+            if sample_rate not in (8000, 16000, 24000) or chunk_ms != 20 or sample_rate != expected:
+                raise ConfigError(
+                    f"Microphone cleanup requires {expected} Hz audio in 20 ms chunks; got {sample_rate} Hz / {chunk_ms} ms"
+                )
         self.processor = processor
         self._subscriber_drops = 0
         self.buffer_seconds = buffer_seconds

@@ -3752,14 +3752,19 @@ class OpenAILiveAdapterTests(unittest.TestCase):
         self.assertIsNone(provider.delegated_utterance("current"))
 
     def test_session_config_splits_voice_and_backend(self):
-        session = live_session_config("gpt-live-1.1", "marin", "Be Mochi.", TOOLS, "gpt-6-luna")
-        self.assertEqual(session["model"], "gpt-live-1.1")
-        self.assertEqual(session["audio"], {"output": {"voice": "marin"}})
+        session = live_session_config("gpt-live-1.2", "senda", "Be Mochi.", TOOLS, "gpt-6-luna", speech_eagerness="low")
+        self.assertEqual(session["model"], "gpt-live-1.2")
+        self.assertEqual(session["speech_eagerness"], "low")
+        self.assertEqual(session["audio"], {"output": {"voice": "senda"}})
         # The voice gets the pet plus a delegation policy naming what the backend can do.
         self.assertTrue(session["instructions"].startswith("Be Mochi.\n\n"))
         self.assertIn("- gesture: Gesture.", session["instructions"])
         self.assertIn("- web search:", session["instructions"])
         self.assertIn("Backchannel policy: no backchannels", session["instructions"])
+        self.assertIn("you cannot see unless the backend looks", session["instructions"])
+        live_video_session = live_session_config("gpt-live-1.2", "senda", "Be Mochi.", TOOLS, "gpt-6-luna", live_video=True)
+        self.assertIn("Live video policy:", live_video_session["instructions"])
+        self.assertNotIn("you cannot see unless the backend looks", live_video_session["instructions"])
         backend = session["delegation"]["responses"]
         self.assertEqual(session["delegation"]["type"], "responses")
         self.assertEqual(
@@ -3771,8 +3776,11 @@ class OpenAILiveAdapterTests(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in backend["tools"][1:]], ["gesture", "end_conversation"])
         wide = live_session_config("gpt-live-1.1", "", "x", [], "gpt-6-sol", web_search=False)
         self.assertEqual(wide["audio"], {"output": {}})
+        self.assertNotIn("speech_eagerness", wide)
         self.assertNotIn("tools", wide["delegation"]["responses"])
         self.assertIn("- none", wide["instructions"])
+        with self.assertRaisesRegex(ConfigError, "OPTICNERVE_REALTIME_SPEECH_EAGERNESS"):
+            live_session_config("gpt-live-1.2", "", "x", [], "gpt-6-luna", speech_eagerness="instant")
 
     def test_speech_gate_cuts_the_continuous_stream_into_stretches(self):
         quiet = square(0.0005, 300, 8000)  # the stream's silence (RMS ~16 of 32768)
@@ -3845,7 +3853,15 @@ class OpenAILiveAdapterTests(unittest.TestCase):
                 server.received[-1].append(message)
                 if message["type"] == "session.close":
                     break
-            await websocket.send(json.dumps({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 16}}))
+            await websocket.send(
+                json.dumps(
+                    {
+                        "type": "session.closed",
+                        "reason": "close_requested",
+                        "usage": {"seconds": 16, "active_seconds": 16, "video_seconds": 8, "ignored": True},
+                    }
+                )
+            )
             await server.collect(websocket)
 
         async def scenario() -> Dict[str, Any]:
@@ -3869,7 +3885,7 @@ class OpenAILiveAdapterTests(unittest.TestCase):
                 await provider.send_image(b"jpeg-2")
                 await provider.send_text("[Say hello first.]")
                 await provider.cancel(0.3)
-                self.assertEqual(await provider.close(), {"voice_seconds": 16.0})
+                self.assertEqual(await provider.close(), {"voice_seconds": 16.0, "active_seconds": 16.0, "video_seconds": 8.0})
                 return {"events": events, "server": server, "provider": provider}
 
         with temp_home(KEYS):
@@ -3956,6 +3972,7 @@ class OpenAILiveAdapterTests(unittest.TestCase):
                 rejected = OpenAILive(self.config, url=url)
                 with self.assertRaisesRegex(RuntimeError, "rejected the session: Unknown parameter"):
                     await rejected.connect("x", [])
+                self.assertIsNone(rejected._ws)
                 await rejected.close()
                 return events
 
@@ -3965,6 +3982,37 @@ class OpenAILiveAdapterTests(unittest.TestCase):
         self.assertEqual([event.kind for event in events], ["error", "go_away"])
         self.assertIn("ended the session (expired)", events[0].message)
         self.assertFalse(events[0].fatal)
+
+    def test_connect_failure_after_session_started_closes_gracefully(self):
+        async def handler(websocket: Any, server: FakeServer) -> None:
+            await server.recv(websocket)
+            await websocket.send(
+                json.dumps({"type": "session.started", "session": {"id": "live_seed", "expires_at": time.time() + 7200}})
+            )
+            async for raw in websocket:
+                message = json.loads(raw)
+                server.received[-1].append(message)
+                if message["type"] == "session.close":
+                    await websocket.send(
+                        json.dumps({"type": "session.closed", "reason": "close_requested", "usage": {"seconds": 3}})
+                    )
+                    break
+            await server.collect(websocket)
+
+        async def scenario() -> tuple[OpenAILive, FakeServer]:
+            async with FakeServer([handler]) as server:
+                provider = OpenAILive(self.config, url=f"ws://127.0.0.1:{server.port}/v1/live/sessions")
+                with patch.object(provider, "_seed_backend", side_effect=RuntimeError("seed failed")):
+                    with self.assertRaisesRegex(RuntimeError, "seed failed"):
+                        await provider.connect("x", [], history=[("user", "hi")])
+                return provider, server
+
+        with temp_home(KEYS):
+            self.config = Config.load()
+            provider, server = asyncio.run(asyncio.wait_for(scenario(), 20))
+        self.assertEqual([m["type"] for m in server.received[0]], ["session.start", "session.close"])
+        self.assertEqual(provider._final_usage, {"voice_seconds": 3.0})
+        self.assertIsNone(provider._ws)
 
 
 class ProviderFactoryTests(unittest.TestCase):
@@ -3991,15 +4039,25 @@ class ProviderFactoryTests(unittest.TestCase):
             self.assertEqual((openai.model, openai.input_rate, openai.output_rate), ("gpt-realtime-2.1", 8000, 8000))
             self.assertEqual(create_provider(config, "openai", telephone=False).input_rate, 24000)
             live = create_provider(config, "openai-live", vision="on-demand")
-            self.assertEqual((live.model, live.input_rate, live.output_rate), ("gpt-live-1.1", 8000, 8000))
+            self.assertEqual((live.model, live.input_rate, live.output_rate), ("gpt-live-1.2", 8000, 8000))
             self.assertEqual((live.backend_model, live.body_language, live.web_search), ("gpt-6-luna", False, True))
+            self.assertEqual(create_provider(config, "openai-live", model="gpt-live-1.1").model, "gpt-live-1.1")
+            eager = create_provider(config, "openai-live", speech_eagerness="high")
+            self.assertEqual(eager.speech_eagerness, "high")
+            self.assertEqual(eager.fresh().speech_eagerness, "high")
+            with self.assertRaisesRegex(ConfigError, "requires --provider openai-live"):
+                create_provider(config, "gemini", speech_eagerness="low")
             self.assertEqual(create_provider(config, "openai-live", telephone=False).output_rate, 24000)
             with self.assertRaisesRegex(ConfigError, "use --provider openai-live"):
-                create_provider(config, "openai", model="gpt-live-1.1")
+                create_provider(config, "openai", model="gpt-live-1.2")
             with self.assertRaisesRegex(ConfigError, "use --provider openai"):
                 create_provider(config, "openai-live", model="gpt-realtime-2.1")
-        with temp_home({**KEYS, "OPTICNERVE_REALTIME_BACKEND_MODEL": "gpt-6-sol"}):
-            self.assertEqual(create_provider(Config.load(), "openai-live").backend_model, "gpt-6-sol")
+        with temp_home({**KEYS, "OPTICNERVE_REALTIME_BACKEND_MODEL": "gpt-6-sol", "OPTICNERVE_REALTIME_SPEECH_EAGERNESS": "low"}):
+            configured = Config.load()
+            configured_live = create_provider(configured, "openai-live")
+            self.assertEqual((configured_live.backend_model, configured_live.speech_eagerness), ("gpt-6-sol", "low"))
+            with self.assertRaisesRegex(ConfigError, "requires --provider openai-live"):
+                create_provider(configured, "gemini")
         with temp_home({"OPENAI_API_KEY": ""}):
             with self.assertRaisesRegex(ConfigError, "OPENAI_API_KEY"):
                 create_provider(Config.load(), "openai-live")

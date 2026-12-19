@@ -401,6 +401,11 @@ class LiveContinuationTests(unittest.TestCase):
         self.assertFalse(provider.renewal_ready())
         provider._handle({"type": "response.event", "event": {"type": "response.completed", "response": {"id": "r2"}}})
         self.assertTrue(provider.renewal_ready())
+        loud = square(0.1, 40, provider.output_rate)
+        provider._audio_events(loud)
+        self.assertFalse(provider.renewal_ready())
+        provider._audio_events(bytes(provider.output_rate * 2))
+        self.assertTrue(provider.renewal_ready())
 
     def test_deadline_is_read_from_provider_and_history_seeds_voice_and_backend(self):
         with temp_home():

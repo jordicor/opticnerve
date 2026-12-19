@@ -950,7 +950,14 @@ class LiveSettingsTests(unittest.TestCase):
         self.assertFalse(args.proactive_vision)
         self.assertEqual(args.idle_timeout, 20.0)
         self.assertIsNone(args.provider)
+        self.assertIsNone(args.transport)
+        self.assertIsNone(args.speech_eagerness)
         self.assertIsInstance(args, argparse.Namespace)
+        rtc_args = build_parser().parse_args(
+            ["live", "--provider", "openai-live", "--transport", "webrtc", "--speech-eagerness", "low", "--proactive-vision"]
+        )
+        self.assertEqual((rtc_args.provider, rtc_args.transport, rtc_args.speech_eagerness), ("openai-live", "webrtc", "low"))
+        self.assertTrue(rtc_args.proactive_vision)
 
     def test_live_mute_needs_no_key_and_refuses_what_only_conversations_use(self):
         from opticnerve.commands.live import LiveCamera, cmd_live
@@ -964,6 +971,8 @@ class LiveSettingsTests(unittest.TestCase):
                 (["--provider", "openai", "--no-barge-in"], "drop --provider, --no-barge-in"),
                 (["--speaker-stream", "tapo"], "drop --speaker-stream"),
                 (["--proactive-vision"], "drop --proactive-vision"),
+                (["--transport", "webrtc"], "drop --transport"),
+                (["--speech-eagerness", "low"], "drop --speech-eagerness"),
             ):
                 with self.assertRaisesRegex(ConfigError, message):
                     cmd_live(config, parser.parse_args(["live", "--mute", *extra]))
@@ -992,6 +1001,75 @@ class LiveSettingsTests(unittest.TestCase):
                 camera = LiveCamera(config, parser.parse_args(["live", "--vision", "off"]), hub, None, [])
             self.assertIs(camera.probe, probe)
             self.assertEqual(create.call_args.kwargs["vision"], "off")
+            self.assertEqual(create.call_args.kwargs["transport"], "websocket")
+            self.assertEqual(create.call_args.kwargs["speech_eagerness"], "")
+            # WebRTC transport and speech_eagerness pass through to create_provider (no standby_seconds in live).
+            probe_rtc = argparse.Namespace(
+                name="openai-live",
+                web_search=True,
+                model="gpt-live-1.2",
+                input_rate=8000,
+                output_rate=8000,
+                seeds_history=True,
+                supports_proactive_video=True,
+            )
+            with (
+                patch("opticnerve.realtime.create_provider", return_value=probe_rtc) as create_rtc,
+                patch("opticnerve.pet.senses.require_vision"),
+            ):
+                LiveCamera(
+                    config,
+                    parser.parse_args(
+                        [
+                            "live",
+                            "--provider",
+                            "openai-live",
+                            "--transport",
+                            "webrtc",
+                            "--speech-eagerness",
+                            "high",
+                            "--proactive-vision",
+                        ]
+                    ),
+                    hub,
+                    None,
+                    [],
+                )
+            self.assertEqual(create_rtc.call_args.kwargs["transport"], "webrtc")
+            self.assertEqual(create_rtc.call_args.kwargs["speech_eagerness"], "high")
+            self.assertNotIn("standby_seconds", create_rtc.call_args.kwargs)
+            # OPTICNERVE_SHARE_IMAGES=false rejects --proactive-vision before opening any device.
+            import dataclasses
+
+            no_images = dataclasses.replace(config, share_images=False)
+            with patch("opticnerve.realtime.require_websockets_connect"):
+                with self.assertRaisesRegex(ConfigError, "image sharing off"):
+                    cmd_live(no_images, parser.parse_args(["live", "--proactive-vision"]))
+            with patch("opticnerve.realtime.create_provider", return_value=probe_rtc):
+                with self.assertRaisesRegex(ConfigError, "image sharing off"):
+                    LiveCamera(no_images, parser.parse_args(["live", "--proactive-vision"]), hub, None, [])
+            # --transport webrtc does not require websockets.connect before device validation.
+            with patch("opticnerve.realtime.require_websockets_connect", side_effect=AssertionError("should not require ws")):
+                with self.assertRaisesRegex(ConfigError, "--duration"):
+                    cmd_live(config, parser.parse_args(["live", "--transport", "webrtc", "--duration", "0"]))
+            # Invalid provider/transport/eagerness combinations and missing proactive-vision extras fail BEFORE LiveControl.
+            with patch("opticnerve.panel.live_control.LiveControl", side_effect=AssertionError("must fail before LiveControl")):
+                with self.assertRaisesRegex(ConfigError, "requires --provider openai-live"):
+                    cmd_live(config, parser.parse_args(["live", "--provider", "gemini", "--transport", "webrtc"]))
+                with patch("opticnerve.realtime.require_websockets_connect"):
+                    with self.assertRaisesRegex(ConfigError, "requires --provider openai-live"):
+                        cmd_live(config, parser.parse_args(["live", "--provider", "gemini", "--speech-eagerness", "low"]))
+                with (
+                    patch("opticnerve.realtime.create_provider", return_value=probe_rtc),
+                    patch("opticnerve.pet.senses.require_vision", side_effect=ConfigError("Install vision extras")),
+                ):
+                    with self.assertRaisesRegex(ConfigError, "Install vision extras"):
+                        cmd_live(
+                            config,
+                            parser.parse_args(
+                                ["live", "--provider", "openai-live", "--transport", "webrtc", "--proactive-vision"]
+                            ),
+                        )
             with patch("opticnerve.realtime.create_provider", return_value=probe):
                 with self.assertRaisesRegex(ConfigError, "Gemini 4 Live"):
                     LiveCamera(config, parser.parse_args(["live", "--proactive-vision"]), hub, None, [])

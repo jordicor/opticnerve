@@ -3,7 +3,7 @@ import threading
 import unittest
 from functools import lru_cache
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import numpy as np
 
@@ -301,6 +301,7 @@ class SceneTests(unittest.TestCase):
                     provider=SimpleNamespace(discard_pending_images=lambda: 0),
                     _log=lambda message: None,
                     _close_eyes=None,  # A companion has no home panel to put in privacy.
+                    _stop_live_video_locked=AsyncMock(),
                 )
                 return await RealtimeSession._vision_settings(
                     session, RealtimeEvent(kind="tool_call", args={"action": "disable"})

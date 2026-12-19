@@ -20,6 +20,7 @@ class RecordingState:
     def __init__(self):
         self.active: bool | None = None
         self.changed_at = 0.0
+        self.generation = 0
         self.changed = asyncio.Event()
         self._latest_observation = 0.0
 
@@ -30,6 +31,7 @@ class RecordingState:
         if recording != self.active:
             self.active = recording
             self.changed_at = time.monotonic()
+            self.generation += 1
             self.changed.set()
             self.changed = asyncio.Event()
 

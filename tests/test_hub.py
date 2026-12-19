@@ -994,7 +994,7 @@ class LivePlaceRunTests(unittest.TestCase):
             "salon": {"host": "192.0.2.11", "place": "home", "room": "salón"},
             "kitchen": {"host": "192.0.2.12", "place": "home", "room": "cocina"},
         }
-        with temp_home(CAMERA_ENV) as home:
+        with temp_home({**CAMERA_ENV, "GEMINI_API_KEY": "test-key"}) as home:
             (home / "cameras.json").write_text(json.dumps(cameras), encoding="utf-8")
             args = build_parser().parse_args(["live", "--place", "home"])
             output = StringIO()
